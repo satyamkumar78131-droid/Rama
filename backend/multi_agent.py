@@ -30,7 +30,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import FileResponse
@@ -58,7 +58,10 @@ DEFAULT_MODELS = [
 # block karta hai (400 'User location is not supported'), isliye Gemini
 # FreeLLMAPI route se hamesha fail hoga.
 
-CHAT_TIMEOUT = 120   # ek chat call ke liye (seconds)
+CHAT_TIMEOUT = 60    # ek chat call ke liye (seconds) — slow agent ka zyada wait nahi
+CHAT_GATHER_SECONDS = 75  # parallel gather ki deadline — iske baad jo jawab mile usi se final
+SYNTH_TIMEOUT = 60   # synthesizer call ke liye (seconds)
+MAX_ALTERNATES = 2   # ek slot pe fail hone par kitne alternate models try karein
 VIDEO_TIMEOUT = 300  # video generation ke liye (server timeout ~5 min)
 MAX_JOBS = 20        # memory me itne jobs rakho, purane hata do
 
@@ -125,8 +128,9 @@ def _http_json(method: str, url: str, key: str, body=None, timeout: int = 60):
         return None, _scrub(str(e), key)
 
 
-def _list_model_ids(key: str):
-    """Live model list -> (ids_list_or_None, error_or_None)."""
+def _list_model_items(key: str):
+    """Live model list -> (items_list_or_None, error_or_None).
+    items = /v1/models ke raw dicts (id, owned_by, type, ...)."""
     data, err = _http_json("GET", FREELLM_BASE + "/v1/models", key, timeout=30)
     if err:
         return None, err
@@ -135,8 +139,143 @@ def _list_model_ids(key: str):
         items = data.get("data") or []
     if not isinstance(items, list):
         return None, "Model list samajh nahi aayi."
+    return items, None
+
+
+def _list_model_ids(key: str):
+    """Live model list -> (ids_list_or_None, error_or_None). (Abhi use nahi hota;
+    _run_job seedha _list_model_items use karta hai taaki ek hi fetch kaafi ho.)"""
+    items, err = _list_model_items(key)
+    if err:
+        return None, err
     ids = [str(m.get("id", "")) for m in items if isinstance(m, dict) and m.get("id")]
     return ids, None
+
+
+# ---------------------------------------------------------------- health filter
+# Sirf wahi models RAMA me dikhte hain jo user ki API keys se ACTUALLY chalte
+# hain. Health ka source: FreeLLMAPI ka GET /v1/providers (unified-key auth) —
+# har platform ka live status deta hai: healthy | rate_limited | invalid |
+# unknown. Sirf 'healthy' kaam karta hai:
+#   rate_limited = key paused hai (jaise Groq 24h) — pause khatm hote hi
+#                  agle live check me wapas aa jata hai.
+#   invalid      = key galat / region-blocked (jaise Gemini Singapore se).
+#   unknown      = kabhi validate nahi hua / error — Gemini ki key bhi
+#                  'unknown' hai aur nahi chalti, isliye unknown bhi bahar.
+# Keyless platforms (server ke startup log se: aihorde, aisense, halx,
+# keenable, kilo, ovh, parallel) ko koi key nahi chahiye — inke models
+# hamesha working hote hain (jaise kilo-auto/free live chal raha tha).
+# Retired models (410 / 'end of life') runtime pe blocklist me jate hain.
+# 'auto' / 'freellmapi' wale virtual router models agent slots me nahi aate —
+# wo asli model nahi, router hain; wo sirf tab working hote jab koi
+# provider healthy ho, isliye unhe list se bahar rakha gaya hai.
+
+KEYLESS_PLATFORMS = {"aihorde", "aisense", "halx", "keenable", "kilo", "ovh", "parallel"}
+_BLOCKED_MODELS = {}  # model_id -> expiry epoch (retired / 410 models, 24h)
+
+
+def _norm_platform(s) -> str:
+    """'Google AI Studio' -> 'googleaistudio', 'NVIDIA NIM' -> 'nvidanim'."""
+    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+
+def _get_provider_health(key: str):
+    """GET /v1/providers -> ({norm_platform_or_name: status}, error_or_None).
+    Live health — har call pe fresh, taaki recover hua model wapas aa jaye."""
+    data, err = _http_json("GET", FREELLM_BASE + "/v1/providers", key, timeout=30)
+    if err:
+        return None, err
+    health = {}
+    try:
+        for p in (data.get("providers") or []):
+            if not isinstance(p, dict):
+                continue
+            status = str(p.get("status") or "").lower()
+            for field in ("platform", "name"):
+                norm = _norm_platform(p.get(field))
+                if norm:
+                    health.setdefault(norm, status)
+    except Exception:
+        return None, "Provider health samajh nahi aayi."
+    return health, None
+
+
+def _model_platform(model_id: str, owned_by: str) -> str:
+    """Model ka platform nikalo: pehle owned_by, phir id ka prefix."""
+    for cand in (owned_by, (model_id or "").split("/")[0]):
+        norm = _norm_platform(cand)
+        if norm:
+            return norm
+    return ""
+
+
+def _is_working(model_id: str, owned_by: str, health, now: float):
+    """(working_bool, reason_str). reason sirf hidden-count ke liye."""
+    if not model_id:
+        return False, "unknown_platform"
+    # Retired / 410 models — runtime blocklist
+    exp = _BLOCKED_MODELS.get(model_id)
+    if exp and exp > now:
+        return False, "retired"
+    if exp:
+        _BLOCKED_MODELS.pop(model_id, None)
+    # Virtual router models ('auto', 'fusion' jaisi — owned_by freellmapi):
+    # asli model nahi hain, agent slots me nahi aane chahiye.
+    if _norm_platform(owned_by) == "freellmapi" or model_id == "auto":
+        return False, "router_model"
+    plat = _model_platform(model_id, owned_by)
+    if not plat:
+        return False, "unknown_platform"
+    if plat in KEYLESS_PLATFORMS:
+        return True, ""
+    status = health.get(plat)
+    if status == "healthy":
+        return True, ""
+    if status == "rate_limited":
+        return False, "paused"
+    if status == "invalid":
+        return False, "invalid"
+    if status == "unknown":
+        return False, "invalid"
+    # Platform /v1/providers me hai hi nahi = uske liye koi enabled key nahi
+    return False, "no_key"
+
+
+def _list_working_models(key: str, items=None):
+    """(working_items_or_None, info_dict, error_or_None).
+    working_items = sirf wahi models jo abhi user ki keys se chalte hain.
+    info = {filtered, total, hidden, hidden_by_reason}.
+    items pehle se mile hon to dobara fetch nahi hota (ek hi job me
+    /v1/models do baar call karna bekaar hai — sleepy server pe slow hota hai).
+    Agar /v1/providers na mile (purana server / network) to unfiltered list
+    wapas milti hai aur filtered=False — frontend ko pata chal jata hai.
+    Key galat ho (401/403) to error propagate hota hai, silent fallback nahi."""
+    if items is None:
+        items, err = _list_model_items(key)
+        if err:
+            return None, {}, err
+    total = len(items)
+    health, herr = _get_provider_health(key)
+    if herr:
+        if "Key galat" in herr or "401" in herr or "403" in herr:
+            return None, {}, herr
+        # Providers endpoint nahi mila — bina filter ke list do (honest flag)
+        return items, {"filtered": False, "total": total, "hidden": 0,
+                       "hidden_by_reason": {}, "reason": herr}, None
+    now = time.time()
+    working = []
+    hidden_by_reason = {}
+    for m in items:
+        if not isinstance(m, dict) or not m.get("id"):
+            continue
+        ok, reason = _is_working(str(m["id"]), str(m.get("owned_by") or ""), health, now)
+        if ok:
+            working.append(m)
+        else:
+            hidden_by_reason[reason] = hidden_by_reason.get(reason, 0) + 1
+    return working, {"filtered": True, "total": total,
+                     "hidden": total - len(working),
+                     "hidden_by_reason": hidden_by_reason}, None
 
 
 def _resolve_model(want: str, available):
@@ -156,8 +295,9 @@ def _resolve_model(want: str, available):
     return want
 
 
-def _chat_once(key: str, model: str, messages, max_tokens: int = 1500, temperature: float = 0.7):
-    """Ek chat call -> (text_or_None, error_or_None)."""
+def _chat_once(key: str, model: str, messages, max_tokens: int = 1500, temperature: float = 0.7, timeout: int = None):
+    """Ek chat call -> (text_or_None, error_or_None, latency_ms)."""
+    t0 = time.monotonic()
     body = {
         "model": model,
         "messages": messages,
@@ -165,31 +305,42 @@ def _chat_once(key: str, model: str, messages, max_tokens: int = 1500, temperatu
         "temperature": temperature,
     }
     data, err = _http_json(
-        "POST", FREELLM_BASE + "/v1/chat/completions", key, body, timeout=CHAT_TIMEOUT
+        "POST", FREELLM_BASE + "/v1/chat/completions", key, body,
+        timeout=timeout or CHAT_TIMEOUT,
     )
+    ms = int((time.monotonic() - t0) * 1000)
     if err:
-        return None, err
+        # Retired / end-of-life model — 24h ke liye blocklist me daalo,
+        # taaki ye model dobara list ya auto-switch me na aaye.
+        low = err.lower()
+        if "retir" in low or "end of life" in low or "410" in low:
+            _BLOCKED_MODELS[model] = time.time() + 24 * 3600
+        return None, err, ms
     try:
         text = (data["choices"][0]["message"]["content"] or "").strip()
     except Exception:
         text = ""
     if not text:
-        return None, "Model ne khaali jawab diya."
-    return _clean(text), None
+        return None, "Model ne khaali jawab diya.", ms
+    return _clean(text), None, ms
 
 
 def _chat_with_fallback(key: str, models, messages, max_tokens: int = 1500, temperature: float = 0.7):
-    """Models ek ke baad ek try karo — jo pehle chale wahi. Returns (text, model_used, note)."""
+    """Models ek ke baad ek try karo — jo pehle chale wahi.
+    Returns (text, model_used, note, latency_ms).
+    Fail hone par agla model AUTOMATICALLY switch hota hai (auto-switch)."""
     last_err = "koi model try nahi hua"
+    last_ms = 0
     for i, model in enumerate(models):
-        text, err = _chat_once(key, model, messages, max_tokens, temperature)
+        text, err, ms = _chat_once(key, model, messages, max_tokens, temperature)
+        last_ms = ms
         if text:
             note = ""
             if i > 0:
                 note = "%s fail hua, %s se kaam hua" % (models[0], model)
-            return text, model, note
+            return text, model, note, ms
         last_err = err or "fail"
-    return None, None, last_err
+    return None, None, last_err, last_ms
 
 
 # ---------------------------------------------------------------- jobs
@@ -221,18 +372,20 @@ def _prune_jobs():
 
 def _step(job, agent: str, model: str = ""):
     """Naya step banao (status running) aur job me jodo."""
-    step = {"agent": agent, "model": model, "status": "running", "text": "", "note": ""}
+    step = {"agent": agent, "model": model, "status": "running", "text": "", "note": "", "latency_ms": None}
     with JOBS_LOCK:
         job["steps"].append(step)
     return step
 
 
-def _finish_step(step, text: str = "", status: str = "done", note: str = ""):
+def _finish_step(step, text: str = "", status: str = "done", note: str = "", latency_ms=None):
     step["status"] = status
     if text:
         step["text"] = text
     if note:
         step["note"] = note
+    if latency_ms is not None:
+        step["latency_ms"] = latency_ms
 
 
 def _set_job(job, status: str, result=None, error: str = ""):
@@ -246,14 +399,50 @@ def _set_job(job, status: str, result=None, error: str = ""):
 
 # ---------------------------------------------------------------- chat mode
 
-def _run_chat(job, models, key):
-    """4 models ek hi sawal ka jawab alag-alag dete hain, phir Synthesizer
-    best parts milakar ek final jawab banata hai."""
-    task = job["task"]
-    answers = [None] * len(models)
+def _run_chat(job, models, key, available=None, working_ids=None):
+    """4 models ek hi sawal ka jawab PARALLEL dete hain, phir Synthesizer
+    best parts milakar EK final jawab banata hai.
 
-    def ask(i, model):
-        return i, _chat_once(
+    ULTRA FAST rules:
+    - 4 calls ek saath (ThreadPool) — kabhi sequential nahi.
+    - Gather ki deadline (CHAT_GATHER_SECONDS) — slow agent ka wait nahi;
+      deadline ke baad jo jawab mile unhi se final banta hai.
+    - AUTO-SWITCH: koi model fail ho (no key / paused / error / timeout)
+      to us slot pe live /v1/models list se dusra model AUTOMATICALLY
+      try hota hai (max MAX_ALTERNATES). Slot khaali nahi chhoda jata.
+    - Failed agents final ko block NAHI karte — jo chale unse final banta hai.
+    - Sirf 1 jawab mile to synthesizer ka extra call nahi — wahi final hai.
+    - Synthesizer sabse FAST good model hota hai.
+    Har answer ke saath real latency_ms milti hai."""
+    task = job["task"]
+    t_start = time.monotonic()
+    deadline = t_start + CHAT_GATHER_SECONDS
+
+    # Alternate pool: SIRF working models (live health se) — failed slot pe
+    # sirf aisa model switch hota hai jo user ki keys se ACTUALLY chalta hai.
+    # working_ids na mile to live list (purana behaviour).
+    pool = []
+    source = working_ids if working_ids else available
+    if source:
+        assigned = set(models)
+        for mid in source:
+            low = mid.lower()
+            if mid in assigned:
+                continue
+            if "gemini" in low or "google" in low:
+                continue
+            pool.append(mid)
+    failed_models = set()
+
+    def next_alternate():
+        while pool:
+            cand = pool.pop(0)
+            if cand not in failed_models:
+                return cand
+        return None
+
+    def ask(slot, model):
+        text, err, ms = _chat_once(
             key,
             model,
             [
@@ -262,33 +451,116 @@ def _run_chat(job, models, key):
             ],
             max_tokens=1200,
         )
+        return slot, model, text, err, ms
 
+    answers = [None] * len(models)
     steps = []
     for m in models:
         steps.append(_step(job, "Agent: " + m, m))
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = [pool.submit(ask, i, m) for i, m in enumerate(models)]
-        for fut in as_completed(futs):
-            i, (text, err) = fut.result()
-            answers[i] = {"model": models[i], "text": text or "", "error": err or ""}
-            if text:
-                _finish_step(steps[i], text, "done")
-            else:
-                _finish_step(steps[i], "", "failed", err or "fail")
+    def mark_failed_slot(i, err, ms):
+        answers[i] = {"model": models[i], "used_model": None, "text": "", "error": err or "fail", "latency_ms": ms, "switched_from": None}
+        _finish_step(steps[i], "", "failed", err or "fail", ms)
 
-    good = [a for a in answers if a["text"]]
+    # NOTE: `with ThreadPoolExecutor` yahan NAHI — uska exit slow stragglers
+    # ka wait karta hai aur deadline bekaar ho jati. Explicit shutdown
+    # (wait=False) se job deadline pe hi khatam hota hai; bacha hua call
+    # background thread me khatam hota hai, job ko rokta nahi.
+    ex = ThreadPoolExecutor(max_workers=8)
+    try:
+        futs = {ex.submit(ask, i, m): (i, m, 0) for i, m in enumerate(models)}
+        while futs:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done, _ = wait(set(futs.keys()), timeout=remaining, return_when=FIRST_COMPLETED)
+            if not done:
+                break
+            for fut in done:
+                slot, model, alt_n = futs.pop(fut)
+                try:
+                    _s, _m, text, err, ms = fut.result()
+                except Exception as e:
+                    text, err, ms = None, _scrub(str(e), key), 0
+                if text:
+                    switched = model if model != models[slot] else None
+                    answers[slot] = {"model": models[slot], "used_model": model, "text": text, "error": "", "latency_ms": ms, "switched_from": switched}
+                    note = ""
+                    if switched:
+                        note = "%s fail hua → %s se jawab mila" % (models[slot], model)
+                    _finish_step(steps[slot], text, "done", note, ms)
+                    steps[slot]["model"] = model
+                else:
+                    failed_models.add(model)
+                    # AUTO-SWITCH: alternate try karo (deadline ke andar, max 2)
+                    if alt_n < MAX_ALTERNATES and time.monotonic() < deadline:
+                        alt = next_alternate()
+                        if alt:
+                            steps[slot]["note"] = "%s fail (%s) → %s try kar raha hai" % (
+                                model, (err or "fail")[:80], alt)
+                            futs[ex.submit(ask, slot, alt)] = (slot, alt, alt_n + 1)
+                            continue
+                    mark_failed_slot(slot, err, ms)
+        # Deadline khatam ya sab done — bache hue pending ko timeout mark karo
+        for fut, (slot, model, alt_n) in list(futs.items()):
+            if answers[slot] is None:
+                mark_failed_slot(
+                    slot,
+                    "Slow tha — %ds me jawab nahi aaya" % CHAT_GATHER_SECONDS,
+                    int((time.monotonic() - t_start) * 1000),
+                )
+            try:
+                fut.cancel()
+            except Exception:
+                pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    good = [a for a in answers if a and a["text"]]
     if not good:
-        _set_job(job, "error", error="Charon models fail ho gaye: " + (answers[0]["error"] if answers else "pata nahi"))
+        _set_job(job, "error", error="Charon models fail ho gaye: " + (answers[0]["error"] if answers and answers[0] else "pata nahi"))
         return
 
-    # Synthesizer — pehla successful model hi combine karega
-    synth_model = good[0]["model"]
-    synth_step = _step(job, "Synthesizer — final jawab", synth_model)
-    combined = "\n\n".join(
-        "--- %s ---\n%s" % (a["model"], a["text"]) for a in good
+    total_ms = int((time.monotonic() - t_start) * 1000)
+
+    agents_meta = []
+    for a in good:
+        agents_meta.append({
+            "model": a["used_model"],
+            "latency_ms": a["latency_ms"],
+            "switched_from": a["switched_from"],
+        })
+    failed_meta = [
+        {"model": a["model"], "error": (a["error"] or "fail")[:120]}
+        for a in answers if a and not a["text"]
+    ]
+    contrib = ", ".join(
+        ("%s (%d ms%s)" % (a["used_model"], a["latency_ms"],
+                           (", %s ki jagah" % a["switched_from"]) if a["switched_from"] else ""))
+        for a in good
     )
-    synth_text, synth_err = _chat_once(
+
+    # Sirf 1 jawab mila — synthesizer ka extra call mat karo, wahi final hai (fast)
+    if len(good) == 1:
+        _set_job(job, "done", result={
+            "final": good[0]["text"],
+            "answers": answers,
+            "agents": agents_meta,
+            "failed": failed_meta,
+            "total_ms": total_ms,
+            "contributions": "Jawab: %s · kul %d ms · sirf %s ka jawab mila, wahi final hai." % (
+                contrib, total_ms, good[0]["used_model"]),
+        })
+        return
+
+    # Synthesizer — sabse FAST good model combine karega
+    good_sorted = sorted(good, key=lambda a: a["latency_ms"] if a["latency_ms"] is not None else 10 ** 9)
+    synth_model = good_sorted[0]["used_model"]
+    synth_step = _step(job, "Synthesizer — ek final jawab", synth_model)
+    combined = "\n\n".join(
+        "--- %s ---\n%s" % (a["used_model"], a["text"]) for a in good
+    )
+    synth_text, synth_err, synth_ms = _chat_once(
         key,
         synth_model,
         [
@@ -296,20 +568,25 @@ def _run_chat(job, models, key):
             {"role": "user", "content": "Question: %s\n\nAnswers:\n%s\n\nGive ONE combined final answer." % (task, combined)},
         ],
         max_tokens=1500,
+        timeout=SYNTH_TIMEOUT,
     )
     if synth_text:
-        _finish_step(synth_step, synth_text, "done")
+        _finish_step(synth_step, synth_text, "done", "", synth_ms)
         final = synth_text
+        synth_note = "Final jawab %s ne milakar banaya." % synth_model
     else:
-        _finish_step(synth_step, "", "failed", synth_err or "fail")
-        # Synthesizer fail ho to bhi kaam kharab nahi — sabse pehle achhe jawab ko final banao
-        final = good[0]["text"]
+        _finish_step(synth_step, "", "failed", synth_err or "fail", synth_ms)
+        # Synthesizer fail ho to bhi kaam kharab nahi — sabse fast jawab ko final banao
+        final = good_sorted[0]["text"]
+        synth_note = "Synthesizer fail hua — %s ka jawab hi final hai." % good_sorted[0]["used_model"]
 
-    contrib = ", ".join(a["model"] for a in good)
     _set_job(job, "done", result={
         "final": final,
         "answers": answers,
-        "contributions": "Jawab in models ne diye: %s. Final jawab %s ne milakar banaya." % (contrib, synth_model if synth_text else good[0]["model"] + " (synthesizer fail hua, iska jawab hi final hai)"),
+        "agents": agents_meta,
+        "failed": failed_meta,
+        "total_ms": total_ms,
+        "contributions": "Jawab: %s · kul %d ms · %s" % (contrib, total_ms, synth_note),
     })
 
 
@@ -329,7 +606,7 @@ def _run_code(job, models, key):
 
     # 1. Planner — task ko steps me todo
     step = _step(job, "Planner — task ko steps me todna", models[0])
-    plan, used, note = _chat_with_fallback(
+    plan, used, note, plan_ms = _chat_with_fallback(
         key, models,
         [
             {"role": "system", "content": "You are the PLANNER agent in a 4-agent coding team. Break the user's coding task into clear, small steps. Output only the plan as a numbered list. Do not write code yet."},
@@ -338,15 +615,15 @@ def _run_code(job, models, key):
         max_tokens=1000,
     )
     if not plan:
-        _finish_step(step, "", "failed", note)
+        _finish_step(step, "", "failed", note, plan_ms)
         _set_job(job, "error", error="Planner fail ho gaya: " + note)
         return
-    _finish_step(step, plan, "done", note)
+    _finish_step(step, plan, "done", note, plan_ms)
     step["model"] = used
 
     # 2. Coder — plan se poora code likho
     step = _step(job, "Coder — code likhna", models[1] if len(models) > 1 else models[0])
-    code_text, used, note = _chat_with_fallback(
+    code_text, used, note, code_ms = _chat_with_fallback(
         key, models,
         [
             {"role": "system", "content": "You are the CODER agent in a 4-agent coding team. Write the COMPLETE working code for the task, following the plan below. Output ONLY the code in one fenced code block, no extra explanation."},
@@ -355,16 +632,16 @@ def _run_code(job, models, key):
         max_tokens=3000,
     )
     if not code_text:
-        _finish_step(step, "", "failed", note)
+        _finish_step(step, "", "failed", note, code_ms)
         _set_job(job, "error", error="Coder fail ho gaya: " + note)
         return
     code = _extract_code(code_text)
-    _finish_step(step, code_text, "done", note)
+    _finish_step(step, code_text, "done", note, code_ms)
     step["model"] = used
 
     # 3. Reviewer — check karo, bugs sudharo, poora sudhra code do
     step = _step(job, "Reviewer — check + sudhaar", models[2] if len(models) > 2 else models[0])
-    reviewed_text, used, note = _chat_with_fallback(
+    reviewed_text, used, note, rev_ms = _chat_with_fallback(
         key, models,
         [
             {"role": "system", "content": "You are the REVIEWER agent in a 4-agent coding team. Check the code below for bugs, edge cases and errors. Fix everything and output the FULL corrected code in one fenced code block. If there are no bugs, output the same code. No extra explanation outside the code block."},
@@ -373,19 +650,19 @@ def _run_code(job, models, key):
         max_tokens=3000,
     )
     if not reviewed_text:
-        _finish_step(step, "", "failed", note)
+        _finish_step(step, "", "failed", note, rev_ms)
         # Reviewer fail ho to coder ka code hi final — kaam rukega nahi
         reviewed_text = code_text
-        _finish_step(step, code_text, "done", "Reviewer fail hua (" + note + ") — Coder ka code hi final hai.")
+        _finish_step(step, code_text, "done", "Reviewer fail hua (" + note + ") — Coder ka code hi final hai.", rev_ms)
         final_code = code
     else:
-        _finish_step(step, reviewed_text, "done", note)
+        _finish_step(step, reviewed_text, "done", note, rev_ms)
         final_code = _extract_code(reviewed_text)
     step["model"] = used
 
     # 4. Tester — verify karo, verdict do (code run nahi karta, honestly batata hai)
     step = _step(job, "Tester — verify + verdict", models[3] if len(models) > 3 else models[0])
-    verdict, used, note = _chat_with_fallback(
+    verdict, used, note, ver_ms = _chat_with_fallback(
         key, models,
         [
             {"role": "system", "content": "You are the TESTER agent in a 4-agent coding team. Verify the code below by careful mental execution: list what you checked, any remaining issues, and a final verdict line starting with either PASS or NEEDS FIX. Be honest — you cannot run the code, so never claim you ran it."},
@@ -394,9 +671,9 @@ def _run_code(job, models, key):
         max_tokens=1200,
     )
     if verdict:
-        _finish_step(step, verdict, "done", note)
+        _finish_step(step, verdict, "done", note, ver_ms)
     else:
-        _finish_step(step, "", "failed", note)
+        _finish_step(step, "", "failed", note, ver_ms)
         verdict = "Tester chal nahi paya — code ko khud check karke chalao."
     step["model"] = used
 
@@ -404,6 +681,7 @@ def _run_code(job, models, key):
         "plan": plan,
         "code": final_code,
         "verdict": verdict,
+        "total_ms": int((time.time() - job["created"]) * 1000),
     })
 
 
@@ -415,7 +693,7 @@ def _run_video(job, models, key, aspect_ratio, duration):
 
     # 1. Prompt-writer — idea ko detailed video prompt banao
     step = _step(job, "Prompt Writer — video prompt likhna", models[0])
-    refined, used, note = _chat_with_fallback(
+    refined, used, note, pw_ms = _chat_with_fallback(
         key, models,
         [
             {"role": "system", "content": "You are the PROMPT WRITER agent for video generation. Rewrite the user's idea into ONE detailed, vivid video prompt (subject, action, setting, camera, lighting, style). Keep it under 60 words. Output only the prompt."},
@@ -424,10 +702,10 @@ def _run_video(job, models, key, aspect_ratio, duration):
         max_tokens=400,
     )
     if not refined:
-        _finish_step(step, "", "failed", note)
+        _finish_step(step, "", "failed", note, pw_ms)
         _set_job(job, "error", error="Prompt Writer fail ho gaya: " + note)
         return
-    _finish_step(step, refined, "done", note)
+    _finish_step(step, refined, "done", note, pw_ms)
     step["model"] = used
 
     # 2. Generator — CogVideoX Flash (server pe ek hi video model)
@@ -450,6 +728,7 @@ def _run_video(job, models, key, aspect_ratio, duration):
         method="POST",
     )
     video_err = None
+    gen_t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=VIDEO_TIMEOUT) as resp:
             ctype = resp.headers.get("Content-Type", "")
@@ -485,14 +764,14 @@ def _run_video(job, models, key, aspect_ratio, duration):
         video_err = _scrub(str(e), key)
 
     if video_err:
-        _finish_step(step, "", "failed", video_err)
+        _finish_step(step, "", "failed", video_err, int((time.monotonic() - gen_t0) * 1000))
         _set_job(job, "error", error="Video nahi bani: " + video_err)
         return
-    _finish_step(step, "Video ban gayi.", "done")
+    _finish_step(step, "Video ban gayi.", "done", "", int((time.monotonic() - gen_t0) * 1000))
 
     # 3. Caption/title writer
     step = _step(job, "Caption Writer — title + caption", models[1] if len(models) > 1 else models[0])
-    caption, used, note = _chat_with_fallback(
+    caption, used, note, cap_ms = _chat_with_fallback(
         key, models,
         [
             {"role": "system", "content": "You are the CAPTION agent. Write a short catchy title (one line), a 1-2 line caption, and 5 viral hashtags for this video. Output title, then caption, then hashtags."},
@@ -501,9 +780,9 @@ def _run_video(job, models, key, aspect_ratio, duration):
         max_tokens=500,
     )
     if caption:
-        _finish_step(step, caption, "done", note)
+        _finish_step(step, caption, "done", note, cap_ms)
     else:
-        _finish_step(step, "", "failed", note)
+        _finish_step(step, "", "failed", note, cap_ms)
         caption = "Caption nahi ban paya — video phir bhi taiyar hai."
     step["model"] = used
 
@@ -511,6 +790,7 @@ def _run_video(job, models, key, aspect_ratio, duration):
         "video_url": "/multi-agent/video/" + job["job_id"],
         "prompt_used": refined,
         "caption": caption,
+        "total_ms": int((time.time() - job["created"]) * 1000),
     })
 
 
@@ -520,16 +800,35 @@ def _run_job(job, models, key, aspect_ratio, duration):
     """Background thread — mode ke hisaab se pipeline chalao. Key yahan
     sirf local variable hai; job record me kabhi save nahi hoti."""
     try:
-        # Live list se model IDs resolve karo (galat ID ho to sahi wala mile)
-        available, _err = _list_model_ids(key)
+        # Model list EK baar fetch karo, phir resolve + health filter dono
+        # usi se karo (do baar /v1/models call karna sleepy server pe slow hai).
+        items, _err = _list_model_items(key)
+        available = [str(m.get("id", "")) for m in (items or [])]
         resolved = [_resolve_model(m, available) for m in models]
-        job["models_used"] = resolved
+        # Health filter: jo slot working nahi hai (key nahi / paused / invalid /
+        # retired), use working model se badlo — honest switch, job me darj.
+        working_items, _winfo, _werr = _list_working_models(key, items)
+        working_ids = [str(m.get("id", "")) for m in (working_items or [])]
+        final_models = []
+        used = set()
+        switches = []
+        for i, m in enumerate(resolved):
+            if working_ids and m not in working_ids:
+                repl = next((w for w in working_ids if w not in used), None)
+                if repl:
+                    switches.append({"slot": i + 1, "from": m, "to": repl,
+                                     "reason": "working nahi hai (key nahi / paused / invalid)"})
+                    m = repl
+            final_models.append(m)
+            used.add(m)
+        job["models_used"] = final_models
+        job["model_switches"] = switches
         if job["mode"] == "chat":
-            _run_chat(job, resolved, key)
+            _run_chat(job, final_models, key, available, working_ids)
         elif job["mode"] == "code":
-            _run_code(job, resolved, key)
+            _run_code(job, final_models, key)
         elif job["mode"] == "video":
-            _run_video(job, resolved, key, aspect_ratio, duration)
+            _run_video(job, final_models, key, aspect_ratio, duration)
         else:
             _set_job(job, "error", error="Galat mode.")
     except Exception as e:
@@ -544,27 +843,31 @@ def _run_job(job, models, key, aspect_ratio, duration):
 
 @router.get("/models")
 def list_models(x_freellm_key: str = Header(default="")):
-    """FreeLLMAPI se live model list. Key header me aati hai, kahin save nahi hoti."""
+    """FreeLLMAPI se live model list — SIRF working models.
+    Live /v1/providers health se filter hoti hai: jin models ke liye koi
+    enabled+healthy key nahi hai (key nahi / paused / invalid / retired),
+    wo list me aate hi nahi. Key add ho ya pause khatm ho to agle live
+    check me model wapas aa jata hai. Key header me aati hai, kahin save nahi hoti."""
     key = (x_freellm_key or "").strip()
     if not key:
         raise HTTPException(
             status_code=400,
             detail="FreeLLMAPI key nahi set hai — RAMA Settings me apni unified key daalo.",
         )
-    data, err = _http_json("GET", FREELLM_BASE + "/v1/models", key, timeout=30)
+    working, info, err = _list_working_models(key)
     if err:
         if "Key galat" in err:
             raise HTTPException(status_code=401, detail=err)
         raise HTTPException(status_code=502, detail="Model list nahi mili: " + err)
-    items = []
-    if isinstance(data, dict):
-        items = data.get("data") or []
     models = [
         {"id": str(m.get("id", "")), "owned_by": str(m.get("owned_by") or "")}
-        for m in items
+        for m in (working or [])
         if isinstance(m, dict) and m.get("id")
     ]
-    return {"models": models}
+    return {"models": models, "filtered": info.get("filtered", False),
+            "total": info.get("total", len(models)),
+            "hidden": info.get("hidden", 0),
+            "hidden_by_reason": info.get("hidden_by_reason", {})}
 
 
 @router.post("/run")
@@ -630,6 +933,7 @@ def get_job(job_id: str):
             "result": job["result"],
             "error": job["error"],
             "models_used": job.get("models_used", []),
+            "model_switches": job.get("model_switches", []),
             "elapsed": int(time.time() - job.get("created", time.time())),
         }
 
