@@ -60,6 +60,7 @@ DEFAULT_MODELS = [
 
 CHAT_TIMEOUT = 60    # ek chat call ke liye (seconds) — slow agent ka zyada wait nahi
 CHAT_GATHER_SECONDS = 75  # parallel gather ki deadline — iske baad jo jawab mile usi se final
+FAST_SWITCH_SECONDS = 3.0  # har model ko 1-3s — 3s me jawab na aaye to alternate fire (race)
 SYNTH_TIMEOUT = 60   # synthesizer call ke liye (seconds)
 MAX_ALTERNATES = 2   # ek slot pe fail hone par kitne alternate models try karein
 VIDEO_TIMEOUT = 300  # video generation ke liye (server timeout ~5 min)
@@ -488,6 +489,9 @@ def _run_chat(job, models, key, available=None, working_ids=None):
 
     ULTRA FAST rules:
     - 4 calls ek saath (ThreadPool) — kabhi sequential nahi.
+    - 1-3s FAST SWITCH (race): har slot ko 3 second — 3s me jawab na aaye to
+      alternate model turant fire hota hai; pehla call bhi chalta rehta hai,
+      jo pehle jawab de wahi slot ka jawab. Slow model ka wait nahi.
     - Gather ki deadline (CHAT_GATHER_SECONDS) — slow agent ka wait nahi;
       deadline ke baad jo jawab mile unhi se final banta hai.
     - AUTO-SWITCH: koi model fail ho (no key / paused / error / timeout)
@@ -557,24 +561,54 @@ def _run_chat(job, models, key, available=None, working_ids=None):
     # ka wait karta hai aur deadline bekaar ho jati. Explicit shutdown
     # (wait=False) se job deadline pe hi khatam hota hai; bacha hua call
     # background thread me khatam hota hai, job ko rokta nahi.
-    ex = ThreadPoolExecutor(max_workers=8)
+    ex = ThreadPoolExecutor(max_workers=12)
+    submitted_at = {}  # future -> submit time (1s race ke liye)
+    raced = set()  # futures jinke liye alternate pehle hi fire ho chuka
     try:
-        futs = {ex.submit(ask, i, m): (i, m, 0) for i, m in enumerate(models)}
+        futs = {}
+        for i, m in enumerate(models):
+            f = ex.submit(ask, i, m)
+            futs[f] = (i, m, 0)
+            submitted_at[f] = time.monotonic()
         while futs:
+            # Sab slots ko jawab mil gaya — slow bache hue calls ka wait nahi.
+            if all(a is not None and a.get("text") for a in answers):
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            done, _ = wait(set(futs.keys()), timeout=remaining, return_when=FIRST_COMPLETED)
+            # 1s FAST SWITCH (race): jo future 1s se pending hai, us slot pe
+            # alternate fire karo — pehla call bhi chalta rehta hai, jo pehle
+            # jawab de wahi slot ka jawab. Har future pe sirf ek baar.
+            now = time.monotonic()
+            for fut, (slot, model, alt_n) in list(futs.items()):
+                if fut in raced:
+                    continue
+                if answers[slot] is not None and answers[slot].get("text"):
+                    continue
+                if alt_n < MAX_ALTERNATES and now - submitted_at.get(fut, now) >= FAST_SWITCH_SECONDS and now < deadline:
+                    alt = next_alternate()
+                    if alt:
+                        raced.add(fut)
+                        steps[slot]["note"] = "%s %ss me jawab nahi diya → %s try kar raha hai" % (model, "%g" % FAST_SWITCH_SECONDS, alt)
+                        nf = ex.submit(ask, slot, alt)
+                        futs[nf] = (slot, alt, alt_n + 1)
+                        submitted_at[nf] = now
+            done, _ = wait(set(futs.keys()), timeout=min(remaining, 0.25), return_when=FIRST_COMPLETED)
             if not done:
-                break
+                continue
             for fut in done:
                 slot, model, alt_n = futs.pop(fut)
+                submitted_at.pop(fut, None)
                 try:
                     _s, _m, text, err, ms = fut.result()
                 except Exception as e:
                     text, err, ms = None, _scrub(str(e), key), 0
+                # Race: alternate pehle jeet chuka ho to ye slow jawab ignore.
+                if answers[slot] is not None and answers[slot].get("text"):
+                    continue
                 if text:
-                    switched = model if model != models[slot] else None
+                    switched = models[slot] if _norm_model_id(model) != _norm_model_id(models[slot]) else None
                     answers[slot] = {"model": models[slot], "used_model": model, "text": text, "error": "", "latency_ms": ms, "switched_from": switched}
                     note = ""
                     if switched:
@@ -589,7 +623,9 @@ def _run_chat(job, models, key, available=None, working_ids=None):
                         if alt:
                             steps[slot]["note"] = "%s fail (%s) → %s try kar raha hai" % (
                                 model, (err or "fail")[:80], alt)
-                            futs[ex.submit(ask, slot, alt)] = (slot, alt, alt_n + 1)
+                            nf = ex.submit(ask, slot, alt)
+                            futs[nf] = (slot, alt, alt_n + 1)
+                            submitted_at[nf] = time.monotonic()
                             continue
                     mark_failed_slot(slot, err, ms)
         # Deadline khatam ya sab done — bache hue pending ko timeout mark karo
