@@ -292,6 +292,41 @@ def _list_working_models(key: str, items=None):
                      "hidden_by_reason": hidden_by_reason}, None
 
 
+def _resolve_working_models(key: str, models):
+    """Run se pehle mange hue models ko live working list se milao.
+
+    Frontend ke saved/default slots purane ho sakte hain (jaise keyed models
+    jab server pe unki provider keys nahi hain) — aise dead slots ko working
+    models se badlo, taaki planner pehle hi step pe fail na ho.
+    Working list na mile to original models hi rakho — run ka error phir
+    asli wajah batayega.
+    """
+    working, _info, err = _list_working_models(key)
+    if err or not working:
+        return models
+    working_ids = [str(m.get("id")) for m in working if m.get("id")]
+    if not working_ids:
+        return models
+    out = [None] * len(models)
+    used = set()
+    # Pass 1: jo manga hua model chal raha hai, wahi apni jagah rakho.
+    for i, want in enumerate(models):
+        resolved = _resolve_model(want, working_ids)
+        if resolved in working_ids and resolved not in used:
+            out[i] = resolved
+            used.add(resolved)
+    # Pass 2: baaki dead slots ko unused working models se bharo.
+    spare = [w for w in working_ids if w not in used]
+    for i, want in enumerate(models):
+        if out[i] is None:
+            if spare:
+                out[i] = spare.pop(0)
+                used.add(out[i])
+            else:
+                out[i] = want
+    return out
+
+
 def _resolve_model(want: str, available):
     """Manga hua model ID live list se milao — exact, phir substring, phir last part."""
     if not available:
@@ -906,6 +941,9 @@ def start_run(req: RunRequest):
         models = list(DEFAULT_MODELS)
     while len(models) < 4:
         models.append(DEFAULT_MODELS[len(models) % len(DEFAULT_MODELS)])
+    # Mange hue models me se jo abhi nahi chalte (provider key nahi hai),
+    # unhe live working models se badlo — planner pehle step pe fail na ho.
+    models = _resolve_working_models(key, models)
     aspect = req.aspect_ratio if req.aspect_ratio in ("16:9", "9:16") else "16:9"
     duration = req.duration if req.duration in ("auto", "5", "10") else "auto"
 
