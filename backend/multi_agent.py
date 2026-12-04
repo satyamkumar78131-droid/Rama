@@ -200,13 +200,24 @@ def _get_provider_health(key: str):
     return health, None
 
 
-def _model_platform(model_id: str, owned_by: str) -> str:
-    """Model ka platform nikalo: pehle owned_by, phir id ka prefix."""
+def _model_candidates(model_id: str, owned_by: str):
+    """Dono pehchan: owned_by aur id ka prefix.
+    Video wale models me owned_by vendor bhi ho sakta hai (jaise 'Qwen')
+    aur id ka prefix provider (jaise 'ovh') — isliye dono check karte hain."""
+    cands = []
     for cand in (owned_by, (model_id or "").split("/")[0]):
         norm = _norm_platform(cand)
-        if norm:
-            return norm
-    return ""
+        if norm and norm not in cands:
+            cands.append(norm)
+    return cands
+
+
+def _matches_keyless(plat: str) -> bool:
+    """Keyless platform: exact ya prefix (jaise 'kiloauto' -> 'kilo')."""
+    for kp in KEYLESS_PLATFORMS:
+        if plat == kp or plat.startswith(kp) or kp.startswith(plat):
+            return True
+    return False
 
 
 def _is_working(model_id: str, owned_by: str, health, now: float):
@@ -223,20 +234,23 @@ def _is_working(model_id: str, owned_by: str, health, now: float):
     # asli model nahi hain, agent slots me nahi aane chahiye.
     if _norm_platform(owned_by) == "freellmapi" or model_id == "auto":
         return False, "router_model"
-    plat = _model_platform(model_id, owned_by)
-    if not plat:
+    plat_cands = _model_candidates(model_id, owned_by)
+    if not plat_cands:
         return False, "unknown_platform"
-    if plat in KEYLESS_PLATFORMS:
-        return True, ""
-    status = health.get(plat)
-    if status == "healthy":
-        return True, ""
-    if status == "rate_limited":
-        return False, "paused"
-    if status == "invalid":
-        return False, "invalid"
-    if status == "unknown":
-        return False, "invalid"
+    # Pehle keyless: video wale models (ovh/kilo/aihorde) bina key ke chalte hain.
+    for plat in plat_cands:
+        if _matches_keyless(plat):
+            return True, ""
+    # Phir keyed: kisi bhi candidate ka platform healthy ho to chalega.
+    for plat in plat_cands:
+        if health.get(plat) == "healthy":
+            return True, ""
+    for plat in plat_cands:
+        status = health.get(plat)
+        if status == "rate_limited":
+            return False, "paused"
+        if status in ("invalid", "unknown"):
+            return False, "invalid"
     # Platform /v1/providers me hai hi nahi = uske liye koi enabled key nahi
     return False, "no_key"
 
