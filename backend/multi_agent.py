@@ -129,10 +129,12 @@ def _http_json(method: str, url: str, key: str, body=None, timeout: int = 60):
         return None, _scrub(str(e), key)
 
 
-def _list_model_items(key: str):
+def _list_model_items(key: str, timeout: int = 30):
     """Live model list -> (items_list_or_None, error_or_None).
-    items = /v1/models ke raw dicts (id, owned_by, type, ...)."""
-    data, err = _http_json("GET", FREELLM_BASE + "/v1/models", key, timeout=30)
+    items = /v1/models ke raw dicts (id, owned_by, type, ...).
+    timeout: request path pe chhota (30s), background job me bada (75s) —
+    sota hua FreeLLMAPI server ~50s me jaagta hai."""
+    data, err = _http_json("GET", FREELLM_BASE + "/v1/models", key, timeout=timeout)
     if err:
         return None, err
     items = []
@@ -141,6 +143,21 @@ def _list_model_items(key: str):
     if not isinstance(items, list):
         return None, "Model list samajh nahi aayi."
     return items, None
+
+
+def _list_model_items_warm(key: str):
+    """Model list — sote hue server ko jagakar lao (background job ke liye).
+
+    Render free server pehli call pe ~50s leta hai; 30s timeout pehle hi
+    haar jata tha, isliye dead default models chalte the aur video ka
+    Prompt Writer 'No provider key' se fail hota tha. 75s timeout + ek
+    retry — server jaag jaye to list mil jati hai.
+    Returns (items_or_None, error_or_None)."""
+    items, err = _list_model_items(key, timeout=75)
+    if items is not None:
+        return items, None
+    time.sleep(5)
+    return _list_model_items(key, timeout=75)
 
 
 def _list_model_ids(key: str):
@@ -196,10 +213,10 @@ def _norm_platform(s) -> str:
     return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
 
 
-def _get_provider_health(key: str):
+def _get_provider_health(key: str, timeout: int = 30):
     """GET /v1/providers -> ({norm_platform_or_name: status}, error_or_None).
     Live health — har call pe fresh, taaki recover hua model wapas aa jaye."""
-    data, err = _http_json("GET", FREELLM_BASE + "/v1/providers", key, timeout=30)
+    data, err = _http_json("GET", FREELLM_BASE + "/v1/providers", key, timeout=timeout)
     if err:
         return None, err
     health = {}
@@ -273,7 +290,7 @@ def _is_working(model_id: str, owned_by: str, health, now: float):
     return False, "no_key"
 
 
-def _list_working_models(key: str, items=None):
+def _list_working_models(key: str, items=None, timeout: int = 30):
     """(working_items_or_None, info_dict, error_or_None).
     working_items = sirf wahi models jo abhi user ki keys se chalte hain.
     info = {filtered, total, hidden, hidden_by_reason}.
@@ -283,11 +300,11 @@ def _list_working_models(key: str, items=None):
     wapas milti hai aur filtered=False — frontend ko pata chal jata hai.
     Key galat ho (401/403) to error propagate hota hai, silent fallback nahi."""
     if items is None:
-        items, err = _list_model_items(key)
+        items, err = _list_model_items(key, timeout=timeout)
         if err:
             return None, {}, err
     total = len(items)
-    health, herr = _get_provider_health(key)
+    health, herr = _get_provider_health(key, timeout=timeout)
     if herr:
         if "Key galat" in herr or "401" in herr or "403" in herr:
             return None, {}, herr
@@ -929,12 +946,18 @@ def _run_job(job, models, key, aspect_ratio, duration):
     try:
         # Model list EK baar fetch karo, phir resolve + health filter dono
         # usi se karo (do baar /v1/models call karna sleepy server pe slow hai).
-        items, _err = _list_model_items(key)
+        # Warm fetch: sota hua server ~50s me jaagta hai — list na mile to
+        # dead models chalakar galat 'No provider key' error dene se behtar
+        # hai saaf bata do ke server se list nahi mili.
+        items, _err = _list_model_items_warm(key)
+        if items is None:
+            _set_job(job, "error", error="FreeLLMAPI server se model list nahi mili — server so raha ho sakta hai. 1 min baad dobara try karo.")
+            return
         available = [str(m.get("id", "")) for m in (items or [])]
         resolved = [_resolve_model(m, available) for m in models]
         # Health filter: jo slot working nahi hai (key nahi / paused / invalid /
         # retired), use working model se badlo — honest switch, job me darj.
-        working_items, _winfo, _werr = _list_working_models(key, items)
+        working_items, _winfo, _werr = _list_working_models(key, items, timeout=75)
         working_ids = [str(m.get("id", "")) for m in (working_items or [])]
         final_models = []
         used = set()  # norm model ids — prefix wali duplicate id dobara na aaye
