@@ -172,6 +172,22 @@ def _list_model_ids(key: str):
 
 KEYLESS_PLATFORMS = {"aihorde", "aisense", "halx", "keenable", "kilo", "ovh", "parallel"}
 _BLOCKED_MODELS = {}  # model_id -> expiry epoch (retired / 410 models, 24h)
+ROUTER_MODEL_IDS = {"auto", "fusion"}  # virtual router — asli model nahi, slow bhi
+_MODEL_LATENCY = {}  # norm model id -> last good latency ms (fast switch ke liye)
+
+
+def _norm_model_id(mid: str) -> str:
+    """'anthropic/claude-opus-4-5' aur 'claude-opus-4-5' EK hi model hain.
+
+    FreeLLMAPI kabhi prefix ke saath id deta hai, kabhi bina — bina
+    normalize kiye wahi model do baar try ho jata hai (pehle fail, phir
+    wahi se jawab — 'X fail hua → X se jawab mila'). Har comparison
+    isi norm id se hoti hai.
+    """
+    s = str(mid or "").strip().lower()
+    if "/" in s:
+        s = s.split("/")[-1]
+    return s
 
 
 def _norm_platform(s) -> str:
@@ -230,9 +246,10 @@ def _is_working(model_id: str, owned_by: str, health, now: float):
         return False, "retired"
     if exp:
         _BLOCKED_MODELS.pop(model_id, None)
-    # Virtual router models ('auto', 'fusion' jaisi — owned_by freellmapi):
-    # asli model nahi hain, agent slots me nahi aane chahiye.
-    if _norm_platform(owned_by) == "freellmapi" or model_id == "auto":
+    # Virtual router models ('auto', 'fusion' — owned_by freellmapi ya id se):
+    # asli model nahi hain, agent slots me nahi aane chahiye. Fusion slow bhi
+    # hai (15s+), isliye id se bhi bahar — owned_by kuch bhi ho.
+    if _norm_platform(owned_by) == "freellmapi" or _norm_model_id(model_id) in ROUTER_MODEL_IDS:
         return False, "router_model"
     plat_cands = _model_candidates(model_id, owned_by)
     if not plat_cands:
@@ -307,21 +324,27 @@ def _resolve_working_models(key: str, models):
     working_ids = [str(m.get("id")) for m in working if m.get("id")]
     if not working_ids:
         return models
+    # Norm id -> canonical id: 'anthropic/claude-opus-4-5' aur
+    # 'claude-opus-4-5' ek hi model — do baar try na ho.
+    canon = {}
+    for w in working_ids:
+        canon.setdefault(_norm_model_id(w), w)
     out = [None] * len(models)
     used = set()
     # Pass 1: jo manga hua model chal raha hai, wahi apni jagah rakho.
     for i, want in enumerate(models):
         resolved = _resolve_model(want, working_ids)
-        if resolved in working_ids and resolved not in used:
-            out[i] = resolved
-            used.add(resolved)
+        nid = _norm_model_id(resolved)
+        if nid in canon and nid not in used:
+            out[i] = canon[nid]
+            used.add(nid)
     # Pass 2: baaki dead slots ko unused working models se bharo.
-    spare = [w for w in working_ids if w not in used]
+    spare = [w for w in working_ids if _norm_model_id(w) not in used]
     for i, want in enumerate(models):
         if out[i] is None:
             if spare:
                 out[i] = spare.pop(0)
-                used.add(out[i])
+                used.add(_norm_model_id(out[i]))
             else:
                 out[i] = want
     return out
@@ -371,13 +394,24 @@ def _chat_once(key: str, model: str, messages, max_tokens: int = 1500, temperatu
         text = ""
     if not text:
         return None, "Model ne khaali jawab diya.", ms
+    # Fast switch ke liye yaad rakho: ye model kitne fast tha.
+    _MODEL_LATENCY[_norm_model_id(model)] = ms
     return _clean(text), None, ms
 
 
 def _chat_with_fallback(key: str, models, messages, max_tokens: int = 1500, temperature: float = 0.7):
     """Models ek ke baad ek try karo — jo pehle chale wahi.
     Returns (text, model_used, note, latency_ms).
-    Fail hone par agla model AUTOMATICALLY switch hota hai (auto-switch)."""
+    Fail hone par agla model AUTOMATICALLY switch hota hai (auto-switch).
+    Wahi model do id se (prefix ke saath/bina) do baar try nahi hota."""
+    seen = set()
+    uniq = []
+    for m in models:
+        nid = _norm_model_id(m)
+        if nid not in seen:
+            seen.add(nid)
+            uniq.append(m)
+    models = uniq
     last_err = "koi model try nahi hua"
     last_ms = 0
     for i, model in enumerate(models):
@@ -473,14 +507,22 @@ def _run_chat(job, models, key, available=None, working_ids=None):
     pool = []
     source = working_ids if working_ids else available
     if source:
-        assigned = set(models)
+        assigned = {_norm_model_id(m) for m in models}
+        seen = set()
         for mid in source:
-            low = mid.lower()
-            if mid in assigned:
+            nid = _norm_model_id(mid)
+            # Slot wala model (kisi bhi id se) dobara pool me nahi — wahi
+            # model do baar try hona hi 'X fail hua → X se jawab mila' tha.
+            if nid in assigned or nid in seen:
                 continue
+            seen.add(nid)
+            low = mid.lower()
             if "gemini" in low or "google" in low:
                 continue
             pool.append(mid)
+        # FAST SWITCH: pehle wo alternate jo pehle sabse fast jawab de chuka
+        # hai — fail hote hi slow model ka wait nahi, fast model pe switch.
+        pool.sort(key=lambda m: _MODEL_LATENCY.get(_norm_model_id(m), 10 ** 9))
     failed_models = set()
 
     def next_alternate():
@@ -859,17 +901,17 @@ def _run_job(job, models, key, aspect_ratio, duration):
         working_items, _winfo, _werr = _list_working_models(key, items)
         working_ids = [str(m.get("id", "")) for m in (working_items or [])]
         final_models = []
-        used = set()
+        used = set()  # norm model ids — prefix wali duplicate id dobara na aaye
         switches = []
         for i, m in enumerate(resolved):
-            if working_ids and m not in working_ids:
-                repl = next((w for w in working_ids if w not in used), None)
+            if working_ids and _norm_model_id(m) not in {_norm_model_id(w) for w in working_ids}:
+                repl = next((w for w in working_ids if _norm_model_id(w) not in used), None)
                 if repl:
                     switches.append({"slot": i + 1, "from": m, "to": repl,
                                      "reason": "working nahi hai (key nahi / paused / invalid)"})
                     m = repl
             final_models.append(m)
-            used.add(m)
+            used.add(_norm_model_id(m))
         job["models_used"] = final_models
         job["model_switches"] = switches
         if job["mode"] == "chat":
