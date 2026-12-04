@@ -27,6 +27,7 @@ from ai_router import AIRouter
 from database import Conversation, Message, Memory, get_db, init_db
 from file_reader import extract_text_from_upload
 from memory import handle_memory_command, save_memory
+from multi_agent import router as multi_agent_router
 from security import CORS_ORIGINS, sanitize_input
 
 load_dotenv()
@@ -39,6 +40,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(multi_agent_router)  # Multi-Agent mode (/multi-agent/*)
 
 router = AIRouter()
 
