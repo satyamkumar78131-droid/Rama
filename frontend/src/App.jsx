@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import MessageList from './components/MessageList.jsx'
 import ChatInput from './components/ChatInput.jsx'
+import MultiAgent from './components/MultiAgent.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import VideoEditor from './components/VideoEditor.jsx'
 import LiveVoice from './components/LiveVoice.jsx'
@@ -18,6 +19,7 @@ const IDEAS = [
 
 const TABS = [
   { id: 'chat', icon: '💬', label: 'Chat' },
+  { id: 'multi', icon: '🤖', label: 'Multi' },
   { id: 'video', icon: '🎬', label: 'Video' },
   { id: 'chats', icon: '📰', label: 'Chats' },
   { id: 'ideas', icon: '💡', label: 'Ideas' },
@@ -349,6 +351,10 @@ export default function App() {
             </button>
             <ChatInput onSend={sendMessage} sending={typing} onFile={handleFile} />
           </>
+        )}
+
+        {tab === 'multi' && (
+          <MultiAgent api={API} />
         )}
 
         {tab === 'video' && (
