@@ -28,6 +28,8 @@ export default function LiveVoice({ api, onSend, onClose }) {
   const restartTimerRef = useRef(null)
   const processingRef = useRef(false)
   const voicesRef = useRef([])
+  const silenceTimerRef = useRef(null)
+  const interimRef = useRef('')
 
   /* ---------- Awaaz ki voices: Android pe der se load hoti hain ---------- */
   function loadVoices() {
@@ -67,6 +69,7 @@ export default function LiveVoice({ api, onSend, onClose }) {
   function stopAll() {
     stoppedRef.current = true
     if (restartTimerRef.current) { clearTimeout(restartTimerRef.current); restartTimerRef.current = null }
+    if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null }
     try { recRef.current?.stop() } catch (e) { /* ignore */ }
     recRef.current = null
     try { window.speechSynthesis?.cancel() } catch (e) { /* ignore */ }
@@ -154,6 +157,22 @@ export default function LiveVoice({ api, onSend, onClose }) {
     speak('Namaste, main Rama hoon. Kya tum mujhe sun pa rahe ho?', null)
   }
 
+  /* ---------- Bolna khatm hone ki pehchan: 2s tak koi nayi awaaz nahi ----------
+     Kuch browsers final result dete hi nahi — sirf interim aata rehta hai,
+     isliye khamoshi dekh kar hi turn khatm karna padta hai. */
+  function armSilenceTimer(rec) {
+    if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current)
+    silenceTimerRef.current = setTimeout(() => {
+      silenceTimerRef.current = null
+      if (stoppedRef.current || processingRef.current) return
+      const text = (finalRef.current + ' ' + (interimRef.current || '')).trim()
+      if (!text) return
+      intentionalStopRef.current = true
+      try { rec.stop() } catch (e) { /* ignore */ }
+      processTurn(text)
+    }, 2000)
+  }
+
   /* ---------- Sunna shuru karo (loop ka ek round) ---------- */
   function startListening() {
     if (stoppedRef.current || mutedRef.current || processingRef.current) return
@@ -170,6 +189,7 @@ export default function LiveVoice({ api, onSend, onClose }) {
       rec.continuous = true
       rec.interimResults = true
       finalRef.current = ''
+      interimRef.current = ''
       intentionalStopRef.current = false
       rec.onresult = (ev) => {
         let interim = ''
@@ -179,14 +199,19 @@ export default function LiveVoice({ api, onSend, onClose }) {
           if (r.isFinal) { finalRef.current += r[0].transcript; gotFinal = true }
           else interim += r[0].transcript
         }
+        interimRef.current = interim
         setTranscript((finalRef.current + ' ' + interim).trim())
         if (gotFinal) {
+          if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null }
           const text = finalRef.current.trim()
           intentionalStopRef.current = true
           try { rec.stop() } catch (e) { /* ignore */ }
           if (text) processTurn(text)
           else if (!stoppedRef.current) scheduleRestart(300)
+          return
         }
+        // Final na aaye to 2s ki khamoshi se samjho user bol chuka
+        if (!stoppedRef.current && !processingRef.current) armSilenceTimer(rec)
       }
       rec.onerror = (ev) => {
         const err = ev && ev.error
@@ -203,8 +228,16 @@ export default function LiveVoice({ api, onSend, onClose }) {
       }
       rec.onend = () => {
         recRef.current = null
+        if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null }
         if (stoppedRef.current || intentionalStopRef.current) return
         if (mutedRef.current || processingRef.current) return
+        // Browser ne khud session band kar diya (pause pe) — jo bola woh process karo
+        const text = (finalRef.current + ' ' + (interimRef.current || '')).trim()
+        if (text) {
+          intentionalStopRef.current = true
+          processTurn(text)
+          return
+        }
         if (phaseRef.current === 'listening') scheduleRestart(200)
       }
       recRef.current = rec
