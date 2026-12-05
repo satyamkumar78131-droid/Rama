@@ -16,7 +16,7 @@ function mdInline(s) {
     .replace(/`([^`\n]+)`/g, '<code>$1</code>')
 }
 
-function mdToHtml(text) {
+export function mdToHtml(text) {
   const lines = escapeHtml(text || '').split('\n')
   let html = ''
   let inUl = false
