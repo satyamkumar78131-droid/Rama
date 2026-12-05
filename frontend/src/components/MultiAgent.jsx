@@ -45,6 +45,108 @@ function agentName(i) {
   return 'Agent ' + String.fromCharCode(65 + (i % 26))
 }
 
+/* ---------- Live Voice visual: awaaz ke saath shape badalne wala particle orb ----------
+   Reference video jaisa — neon particles, har agent ka apna rang + shape:
+   Agent A = cyan orb, B = purple ring, C = green bloom, D = orange lehar.
+   Bolte waqt particles awaaz ki lay pe phoolte hain; sunte waqt shaant rehte hain. */
+const VOICE_AGENT_STYLE = [
+  { hue: 190, shape: 0 }, // A — cyan orb
+  { hue: 280, shape: 1 }, // B — purple ring
+  { hue: 150, shape: 2 }, // C — green bloom
+  { hue: 30, shape: 3 },  // D — orange lehar
+]
+
+function agentVoiceIndex(name) {
+  if (!name) return -1
+  const m = /Agent ([A-Z])/.exec(String(name))
+  if (!m) return -1
+  return m[1].charCodeAt(0) - 65
+}
+
+function VoiceVisualizer({ phase, speakingName }) {
+  const canvasRef = useRef(null)
+  const stateRef = useRef({ phase, speakingName })
+  stateRef.current = { phase, speakingName }
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    const W = canvas.width
+    const H = canvas.height
+    const cx = W / 2
+    const cy = H / 2
+    const N = 300
+    const parts = []
+    for (let i = 0; i < N; i++) {
+      parts.push({ a: (i / N) * Math.PI * 2, off: Math.random() * Math.PI * 2, sp: 0.4 + Math.random() * 0.8, sz: 1 + Math.random() * 2.2 })
+    }
+    let raf = null
+    let shape = 0
+    let targetShape = 0
+    let shapeMix = 1
+    let hue = 210
+
+    function shapePoint(kind, a, t, amp) {
+      const R = 62 * (1 + amp * 0.28)
+      if (kind === 0) { // orb
+        const r = R + Math.sin(a * 3 + t) * 5
+        return [cx + Math.cos(a) * r, cy + Math.sin(a) * r * 0.92]
+      }
+      if (kind === 1) { // ring wave
+        const r = R * 0.94 + Math.sin(a * 5 + t * 1.4) * 15 * (0.5 + amp)
+        return [cx + Math.cos(a) * r, cy + Math.sin(a) * r]
+      }
+      if (kind === 2) { // bloom
+        const r = 30 + (Math.sin(a * 8) > 0 ? 34 : 10) + Math.sin(t * 2 + a * 2) * 4
+        return [cx + Math.cos(a) * r * (1 + amp * 0.2), cy + Math.sin(a) * r * (1 + amp * 0.2)]
+      }
+      // ribbon (music note jaisi lehar)
+      const x = 34 + (a / (Math.PI * 2)) * (W - 68)
+      const y = cy + Math.sin(a * 2 + t * 2) * 32 * Math.sin(a / 2) * (0.6 + amp * 0.6)
+      return [x, y]
+    }
+
+    function frame(now) {
+      const t = now / 1000
+      const st = stateRef.current
+      const idx = agentVoiceIndex(st.speakingName)
+      const style = idx >= 0 ? VOICE_AGENT_STYLE[idx % VOICE_AGENT_STYLE.length] : null
+      const speaking = st.phase === 'speaking'
+      const listening = st.phase === 'listening'
+      const wantShape = style ? style.shape : (st.phase === 'thinking' ? 1 : 0)
+      const wantHue = style ? style.hue : (st.phase === 'thinking' ? 265 : 210)
+      if (wantShape !== targetShape) { shape = targetShape; targetShape = wantShape; shapeMix = 0 }
+      if (shapeMix < 1) shapeMix = Math.min(1, shapeMix + 0.02)
+      hue += (wantHue - hue) * 0.05
+      // awaaz ki lay — bolte waqt tez, sunte waqt halki
+      const amp = speaking
+        ? 0.55 + 0.45 * Math.abs(Math.sin(t * 3.1)) * Math.abs(Math.sin(t * 1.7 + 1))
+        : listening ? 0.18 + 0.1 * Math.sin(t * 1.2) : 0.3 + 0.15 * Math.sin(t * 0.9)
+      ctx.clearRect(0, 0, W, H)
+      ctx.globalCompositeOperation = 'lighter'
+      for (const p of parts) {
+        const a = p.a + t * 0.12 * p.sp
+        const [x1, y1] = shapePoint(shape, a, t, amp)
+        const [x2, y2] = shapePoint(targetShape, a, t, amp)
+        const x = x1 + (x2 - x1) * shapeMix
+        const y = y1 + (y2 - y1) * shapeMix
+        const tw = 0.55 + 0.45 * Math.sin(t * 2 + p.off)
+        ctx.beginPath()
+        ctx.fillStyle = `hsla(${Math.round(hue + Math.sin(p.off) * 24)}, 100%, ${Math.round(62 + tw * 12)}%, ${0.55 + tw * 0.4})`
+        ctx.arc(x, y, p.sz * (0.8 + amp * 0.7), 0, Math.PI * 2)
+        ctx.fill()
+      }
+      ctx.globalCompositeOperation = 'source-over'
+      raf = requestAnimationFrame(frame)
+    }
+    raf = requestAnimationFrame(frame)
+    return () => { if (raf) cancelAnimationFrame(raf) }
+  }, [])
+
+  return <canvas ref={canvasRef} className="ma-voice-canvas" width={280} height={280} />
+}
+
 function fmtTotal(ms) {
   if (ms === null || ms === undefined) return ''
   if (ms >= 1000) return (ms / 1000).toFixed(1) + 's'
@@ -894,8 +996,17 @@ export default function MultiAgent({ api }) {
             <span className="live-title">🎙️ Multi Live Voice</span>
             <button type="button" className="live-close" onClick={stopVoice} aria-label="Band karo">✕</button>
           </div>
-          <div className={`live-orb ${voicePhase === 'listening' ? 'listening' : voicePhase === 'speaking' ? 'speaking' : voicePhase === 'thinking' ? 'thinking' : ''}`}>
-            {voicePhase === 'speaking' ? '🔊' : voicePhase === 'thinking' ? '🤔' : '🎙️'}
+          <VoiceVisualizer phase={voicePhase} speakingName={speakingName} />
+          <div className="ma-voice-avatars">
+            {[0, 1, 2, 3].map((i) => (
+              <span
+                key={i}
+                className={`ma-voice-avatar ${speakingName === agentName(i) ? 'ma-voice-avatar-on' : ''}`}
+                style={{ background: `hsl(${VOICE_AGENT_STYLE[i].hue} 90% 52%)` }}
+              >
+                {agentName(i).replace('Agent ', '')}
+              </span>
+            ))}
           </div>
           <div className="live-status">{voiceStatusText()}</div>
           {voiceText && (
