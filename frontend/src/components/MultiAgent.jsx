@@ -200,6 +200,8 @@ export default function MultiAgent({ api }) {
   const autoSpokenRef = useRef(new Set()) // text mode me final sunaya ja chuka
   const voicePhaseRef = useRef('idle')
   const voiceFinalRef = useRef('')
+  const voiceInterimRef = useRef('')
+  const voiceSilenceRef = useRef(null)
   const voiceProcRef = useRef(false)
   const voicesRef = useRef([])
 
@@ -421,6 +423,7 @@ export default function MultiAgent({ api }) {
   useEffect(() => () => {
     try { voiceRecRef.current?.stop() } catch (e) { /* ignore */ }
     try { window.speechSynthesis?.cancel() } catch (e) { /* ignore */ }
+    if (voiceSilenceRef.current) clearTimeout(voiceSilenceRef.current)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -562,6 +565,21 @@ export default function MultiAgent({ api }) {
     next()
   }
 
+  /* ---------- Bolna khatm hone ki pehchan: 2s tak koi nayi awaaz nahi ----------
+     Kuch browsers final result dete hi nahi — sirf interim aata rehta hai,
+     isliye khamoshi dekh kar hi turn khatm karna padta hai. */
+  function armVoiceSilenceTimer(rec) {
+    if (voiceSilenceRef.current) clearTimeout(voiceSilenceRef.current)
+    voiceSilenceRef.current = setTimeout(() => {
+      voiceSilenceRef.current = null
+      if (voiceStopRef.current || voiceProcRef.current) return
+      const text = (voiceFinalRef.current + ' ' + (voiceInterimRef.current || '')).trim()
+      if (!text) return
+      try { rec.stop() } catch (e) { /* ignore */ }
+      processVoiceTurn(text)
+    }, 2000)
+  }
+
   async function processVoiceTurn(text) {
     if (voiceStopRef.current) return
     voiceProcRef.current = true
@@ -596,6 +614,7 @@ export default function MultiAgent({ api }) {
       rec.continuous = true
       rec.interimResults = true
       voiceFinalRef.current = ''
+      voiceInterimRef.current = ''
       let intentionalStop = false
       rec.onresult = (ev) => {
         let interim = ''
@@ -605,14 +624,19 @@ export default function MultiAgent({ api }) {
           if (r.isFinal) { voiceFinalRef.current += r[0].transcript; gotFinal = true }
           else interim += r[0].transcript
         }
+        voiceInterimRef.current = interim
         setVoiceText((voiceFinalRef.current + ' ' + interim).trim())
         if (gotFinal) {
+          if (voiceSilenceRef.current) { clearTimeout(voiceSilenceRef.current); voiceSilenceRef.current = null }
           const text = voiceFinalRef.current.trim()
           intentionalStop = true
           try { rec.stop() } catch (e) { /* ignore */ }
           if (text) processVoiceTurn(text)
           else if (!voiceStopRef.current) setTimeout(startVoiceListening, 300)
+          return
         }
+        // Final na aaye to 2s ki khamoshi se samjho user bol chuka
+        if (!voiceStopRef.current && !voiceProcRef.current) armVoiceSilenceTimer(rec)
       }
       rec.onerror = (ev) => {
         const err = ev && ev.error
@@ -628,8 +652,15 @@ export default function MultiAgent({ api }) {
       }
       rec.onend = () => {
         voiceRecRef.current = null
+        if (voiceSilenceRef.current) { clearTimeout(voiceSilenceRef.current); voiceSilenceRef.current = null }
         if (voiceStopRef.current || intentionalStop) return
         if (voiceProcRef.current) return
+        // Browser ne khud session band kar diya (pause pe) — jo bola woh process karo
+        const text = (voiceFinalRef.current + ' ' + (voiceInterimRef.current || '')).trim()
+        if (text) {
+          processVoiceTurn(text)
+          return
+        }
         if (voicePhaseRef.current === 'listening') setTimeout(startVoiceListening, 200)
       }
       voiceRecRef.current = rec
@@ -664,6 +695,7 @@ export default function MultiAgent({ api }) {
 
   function stopVoice() {
     voiceStopRef.current = true
+    if (voiceSilenceRef.current) { clearTimeout(voiceSilenceRef.current); voiceSilenceRef.current = null }
     try { voiceRecRef.current?.stop() } catch (e) { /* ignore */ }
     voiceRecRef.current = null
     try { window.speechSynthesis?.cancel() } catch (e) { /* ignore */ }
