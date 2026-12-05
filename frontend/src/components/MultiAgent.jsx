@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { mdToHtml } from './MessageList.jsx'
 
 /* RAMA — Multi-Agent mode, FreeLLMAPI chat jaisa interface.
    4 AI models milkar ek hi task karte hain (code / chat / video),
@@ -391,7 +392,7 @@ export default function MultiAgent({ api }) {
     if (msg.mode === 'chat') {
       return (
         <div>
-          <p className="ma-final-text">{result.final}</p>
+          <div className="ma-final-text" dangerouslySetInnerHTML={{ __html: mdToHtml(result.final) }} />
           {renderMeta(msg)}
           {renderShow(msg)}
         </div>
@@ -417,7 +418,7 @@ export default function MultiAgent({ api }) {
         <a className="wide-btn ma-download" href={`${api}${result.video_url}`} download>
           ⬇️ Video download karo
         </a>
-        <p className="ma-final-text">{result.caption}</p>
+        <div className="ma-final-text" dangerouslySetInnerHTML={{ __html: mdToHtml(result.caption) }} />
         <p className="muted">Prompt: {result.prompt_used}</p>
         {renderMeta(msg)}
         {renderShow(msg)}
