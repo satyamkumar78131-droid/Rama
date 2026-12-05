@@ -1201,6 +1201,12 @@ body {
 .ma-final h3:first-child { margin-top: 0; }
 
 .ma-final-text { font-size: 15px; color: #111; white-space: pre-wrap; word-break: break-word; }
+.ma-final-text p { margin: 0 0 8px; }
+.ma-final-text p:last-child { margin-bottom: 0; }
+.ma-final-text ul, .ma-final-text ol { margin: 0 0 8px; padding-left: 20px; }
+.ma-final-text li { margin-bottom: 4px; }
+.ma-final-text h1, .ma-final-text h2, .ma-final-text h3 { margin: 10px 0 6px; font-size: 16px; }
+.ma-final-text code { background: rgba(0, 0, 0, 0.08); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
 
 .ma-code {
   white-space: pre-wrap;
