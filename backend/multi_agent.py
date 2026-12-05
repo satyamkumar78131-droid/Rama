@@ -447,7 +447,7 @@ def _chat_with_fallback(key: str, models, messages, max_tokens: int = 1500, temp
 # ---------------------------------------------------------------- jobs
 
 class RunRequest(BaseModel):
-    mode: str  # "code" | "chat" | "video"
+    mode: str  # "code" | "chat" | "video" | "group"
     task: str
     models: Optional[List[str]] = None
     key: str = ""
@@ -782,6 +782,89 @@ def _run_chat(job, models, key, available=None, working_ids=None):
 
 # ---------------------------------------------------------------- code mode
 
+def _run_group(job, models, key, available=None, working_ids=None):
+    """GROUP DISCUSSION — WhatsApp group jaisi baat-cheet.
+    4 agents ek ke baad ek bolte hain (ek bolega, baaki sunenge):
+    - Agent A pehle jawab deta hai.
+    - Agent B, A ka jawab SUN kar jawab deta hai (sehmat / jod / asahmat).
+    - Agent C, A+B ko sun kar; Agent D, A+B+C ko sun kar.
+    Sequential hai — parallel nahi. Har slot pe fail ho to alternate model.
+    Result: answers (slot order) + final (aakhri agent ka jawab)."""
+    task = job["task"]
+
+    # Alternate pool — chat jaisa (working models, router/gemini bahar)
+    pool = []
+    source = working_ids if working_ids else available
+    if source:
+        assigned = {_norm_model_id(m) for m in models}
+        seen = set()
+        for mid in source:
+            nid = _norm_model_id(mid)
+            if nid in assigned or nid in seen:
+                continue
+            seen.add(nid)
+            if nid in ROUTER_MODEL_IDS:
+                continue
+            low = mid.lower()
+            if "gemini" in low or "google" in low:
+                continue
+            pool.append(mid)
+        pool.sort(key=lambda m: _MODEL_LATENCY.get(_norm_model_id(m), 10 ** 9))
+    failed_models = set()
+
+    def next_alternate():
+        while pool:
+            cand = pool.pop(0)
+            if cand not in failed_models:
+                return cand
+        return None
+
+    answers = [None] * len(models)
+    steps = []
+    for i, m in enumerate(models):
+        steps.append(_step(job, "Agent " + chr(65 + i), m))
+
+    heard = []  # pehle agents ke jawab (letter, text)
+    for i, m in enumerate(models):
+        letter = chr(65 + i)
+        if heard:
+            context = "\n\n".join("Agent %s ne kaha: %s" % (l, t) for l, t in heard)
+            user_text = "Sawal: %s\n\n%s\n\nAb tum (Agent %s) jawab do — pehle agents ki baat sun kar. Sehemat ho to jodo, asahmat ho to wajah ke saath batao. Jawab 2-4 line me, usi bhasha me jis me sawal hai." % (task, context, letter)
+        else:
+            user_text = task
+        system = "You are Agent %s in a group discussion with 4 AI agents (Agent A, B, C, D). The user asked a question. Answer in the same language as the question, in 2-4 lines. Do not invent facts." % letter
+        cands = [m]
+        for _ in range(MAX_ALTERNATES):
+            alt = next_alternate()
+            if alt:
+                cands.append(alt)
+        text, used, note, ms = _chat_with_fallback(key, cands, [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_text},
+        ], max_tokens=800)
+        if text:
+            answers[i] = {"model": m, "used_model": used, "text": text, "error": "", "latency_ms": ms, "switched_from": (m if used and _norm_model_id(used) != _norm_model_id(m) else None)}
+            heard.append((letter, text))
+            _finish_step(steps[i], text, "done", note or "", ms)
+        else:
+            failed_models.add(_norm_model_id(m))
+            answers[i] = {"model": m, "used_model": None, "text": "", "error": note or "fail", "latency_ms": ms, "switched_from": None}
+            _finish_step(steps[i], "", "failed", note or "fail", ms)
+
+    good = [a for a in answers if a and a.get("text")]
+    if not good:
+        _set_job(job, "error", error="Koi agent jawab nahi de paya.")
+        return
+    total_ms = int(sum((a.get("latency_ms") or 0) for a in answers))
+    _set_job(job, "done", result={
+        "answers": answers,
+        "agents": [{"model": (a.get("used_model") or a.get("model")), "latency_ms": a.get("latency_ms"), "switched_from": a.get("switched_from")} for a in good],
+        "failed": [{"model": a.get("model"), "error": a.get("error")} for a in answers if a and not a.get("text")],
+        "final": good[-1]["text"],
+        "total_ms": total_ms,
+    })
+
+
 def _extract_code(text: str) -> str:
     """Fenced code block ho to sabse bada block nikalo, warna poora text."""
     blocks = re.findall(r"```(?:\w+)?\n(.*?)```", text, flags=re.S)
@@ -1003,6 +1086,12 @@ def _save_multi_memory(job):
             answer = (result.get("final") or "").strip()
         elif mode == "code":
             answer = (result.get("code") or "").strip()
+        elif mode == "group":
+            parts = []
+            for idx, a in enumerate(result.get("answers") or []):
+                if a and a.get("text"):
+                    parts.append("Agent %s: %s" % (chr(65 + idx), a["text"]))
+            answer = "\n\n".join(parts).strip()
         else:
             return  # video ka text jawab nahi hota
         if not answer:
@@ -1057,6 +1146,8 @@ def _run_job(job, models, key, aspect_ratio, duration):
         job["model_switches"] = switches
         if job["mode"] == "chat":
             _run_chat(job, final_models, key, available, working_ids)
+        elif job["mode"] == "group":
+            _run_group(job, final_models, key, available, working_ids)
         elif job["mode"] == "code":
             _run_code(job, final_models, key)
         elif job["mode"] == "video":
@@ -1109,8 +1200,8 @@ def list_models(x_freellm_key: str = Header(default="")):
 def start_run(req: RunRequest):
     """Multi-agent run shuru karo — turant {job_id} milta hai, kaam background me."""
     mode = (req.mode or "").lower()
-    if mode not in ("code", "chat", "video"):
-        raise HTTPException(status_code=400, detail="Mode code, chat ya video hona chahiye.")
+    if mode not in ("code", "chat", "video", "group"):
+        raise HTTPException(status_code=400, detail="Mode code, chat, video ya group hona chahiye.")
     task = (req.task or "").strip()
     if not task:
         raise HTTPException(status_code=400, detail="Task khali hai — pehle likho kya karwana hai.")
