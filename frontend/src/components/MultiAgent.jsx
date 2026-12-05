@@ -39,6 +39,12 @@ function fmtMs(ms) {
   return Number(ms).toLocaleString('en-IN') + ' ms'
 }
 
+/* Agent naam A se Z: slot 0 → Agent A, 1 → Agent B, 2 → Agent C, 3 → Agent D.
+   Naam slot ka hai, model ka nahi — model fail hoke badle to bhi naam wahi. */
+function agentName(i) {
+  return 'Agent ' + String.fromCharCode(65 + (i % 26))
+}
+
 function fmtTotal(ms) {
   if (ms === null || ms === undefined) return ''
   if (ms >= 1000) return (ms / 1000).toFixed(1) + 's'
@@ -72,6 +78,27 @@ export default function MultiAgent({ api }) {
   const pollRef = useRef(null)
   const timerRef = useRef(null)
   const logRef = useRef(null)
+
+  /* ---------- Live Voice: sab models bol kar jawab denge ---------- */
+  const [voiceOn, setVoiceOn] = useState(false)
+  const [voicePhase, setVoicePhase] = useState('idle') // idle | listening | thinking | speaking | error
+  const [voiceText, setVoiceText] = useState('')
+  const [speakingName, setSpeakingName] = useState('')
+  const [voiceError, setVoiceError] = useState('')
+  const [srSupported] = useState(() => {
+    try { return !!(window.SpeechRecognition || window.webkitSpeechRecognition) } catch (e) { return false }
+  })
+  const [ttsSupported] = useState(() => {
+    try { return 'speechSynthesis' in window } catch (e) { return false }
+  })
+  const voiceRecRef = useRef(null)
+  const voiceStopRef = useRef(false)
+  const voiceMsgRef = useRef(null) // voice wale run ki ai msg id
+  const voiceSpokenRef = useRef(new Set())
+  const voicePhaseRef = useRef('idle')
+  const voiceFinalRef = useRef('')
+  const voiceProcRef = useRef(false)
+  const voicesRef = useRef([])
 
   const modelOptions = models.length > 0
     ? models.map((m) => m.id)
@@ -181,17 +208,17 @@ export default function MultiAgent({ api }) {
   }
 
   /* ---------- Run ---------- */
-  async function startRun() {
+  async function startRun(textOverride) {
     if (!key) {
       setRunError('Pehle FreeLLMAPI unified key daalo — upar Settings me.')
-      return
+      return null
     }
-    if (!task.trim()) {
+    const text = (textOverride !== undefined && textOverride !== null ? textOverride : task).trim()
+    if (!text) {
       setRunError('Pehle task likho — kya karwana hai?')
-      return
+      return null
     }
-    if (running) return
-    const text = task.trim()
+    if (running) return null
     const useMode = mode
     setRunError('')
     setTask('')
@@ -223,17 +250,19 @@ export default function MultiAgent({ api }) {
         setMessages((prev) => prev.map((m) => (
           m.id === aiId ? { ...m, status: 'error', error: data.detail || 'Run shuru nahi ho paya.' } : m
         )))
-        return
+        return null
       }
       const jobId = data.job_id
       pollRef.current = setInterval(() => pollJob(aiId, jobId), 1500)
       timerRef.current = setInterval(() => setElapsed((s) => s + 1), 1000)
       pollJob(aiId, jobId)
+      return aiId
     } catch (e) {
       setRunning(false)
       setMessages((prev) => prev.map((m) => (
         m.id === aiId ? { ...m, status: 'error', error: 'Backend se connect nahi ho pa raha — dobara try karo.' } : m
       )))
+      return null
     }
   }
 
@@ -263,6 +292,273 @@ export default function MultiAgent({ api }) {
     setTimeout(() => setCopied(false), 1500)
   }
 
+  /* ---------- Live Voice: suno → sab agents bol kar jawab den → phir suno ---------- */
+  function setVoicePhaseBoth(p) {
+    voicePhaseRef.current = p
+    setVoicePhase(p)
+  }
+
+  function loadVoices() {
+    try {
+      const vs = window.speechSynthesis.getVoices() || []
+      if (vs.length) voicesRef.current = vs
+      return vs
+    } catch (e) { return [] }
+  }
+
+  useEffect(() => {
+    loadVoices()
+    const onVoices = () => loadVoices()
+    try { window.speechSynthesis?.addEventListener('voiceschanged', onVoices) } catch (e) { /* ignore */ }
+    return () => { try { window.speechSynthesis?.removeEventListener('voiceschanged', onVoices) } catch (e) { /* ignore */ } }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  /* Band hone pe mic + awaaz dono roko */
+  useEffect(() => () => {
+    try { voiceRecRef.current?.stop() } catch (e) { /* ignore */ }
+    try { window.speechSynthesis?.cancel() } catch (e) { /* ignore */ }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  /* Voice wale run ka jawab aate hi bolna shuru karo */
+  useEffect(() => {
+    if (!voiceOn || !voiceMsgRef.current) return
+    const m = messages.find((x) => x.id === voiceMsgRef.current)
+    if (!m || voiceSpokenRef.current.has(m.id)) return
+    if (m.status === 'done' && m.job && m.job.result) {
+      voiceSpokenRef.current.add(m.id)
+      voiceProcRef.current = false
+      speakAnswers(m.job.result)
+    } else if (m.status === 'error') {
+      voiceSpokenRef.current.add(m.id)
+      voiceProcRef.current = false
+      setVoicePhaseBoth('speaking')
+      setSpeakingName('')
+      speakText('Kuch galat ho gaya, dobara bolo.', () => {
+        if (!voiceStopRef.current) startVoiceListening()
+      })
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages, voiceOn])
+
+  /* Jawab ko chhote tukdon me todo — Android pe lamba text ek saath nahi bolta */
+  function splitSentences(text) {
+    const parts = String(text).replace(/\*\*/g, '').split(/(?<=[.!?।\n])\s+/)
+    const chunks = []
+    for (const p of parts) {
+      const t = p.trim()
+      if (!t) continue
+      if (t.length <= 160) { chunks.push(t); continue }
+      const words = t.split(/\s+/)
+      let cur = ''
+      for (const w of words) {
+        if ((cur + ' ' + w).trim().length > 160 && cur) { chunks.push(cur.trim()); cur = w }
+        else cur = (cur + ' ' + w).trim()
+      }
+      if (cur) chunks.push(cur.trim())
+    }
+    return chunks.length ? chunks : [String(text)]
+  }
+
+  function pickVoice() {
+    const voices = voicesRef.current.length ? voicesRef.current : loadVoices()
+    const hi = voices.find((v) => v.lang && v.lang.toLowerCase().startsWith('hi'))
+    if (hi) return hi
+    return voices.length ? voices[0] : null
+  }
+
+  function speakText(text, after) {
+    if (!ttsSupported || !text) { if (after) after(); return }
+    const chunks = splitSentences(text)
+    let idx = 0
+    let done = false
+    const finish = () => { if (!done) { done = true; if (after) after() } }
+    const speakChunk = () => {
+      if (voiceStopRef.current) { finish(); return }
+      if (idx >= chunks.length) { finish(); return }
+      const part = chunks[idx++]
+      try {
+        const u = new SpeechSynthesisUtterance(part)
+        u.lang = 'hi-IN'
+        u.rate = 1.0
+        const v = pickVoice()
+        if (v) u.voice = v
+        let advanced = false
+        let watchdog = null
+        const next = () => {
+          if (advanced) return
+          advanced = true
+          if (watchdog) clearTimeout(watchdog)
+          setTimeout(speakChunk, 60)
+        }
+        watchdog = setTimeout(next, Math.max(5000, part.length * 120))
+        u.onend = next
+        u.onerror = next
+        window.speechSynthesis.speak(u)
+      } catch (e) {
+        finish()
+      }
+    }
+    try { window.speechSynthesis.cancel() } catch (e) { /* ignore */ }
+    if (!voicesRef.current.length && !loadVoices().length) {
+      setTimeout(speakChunk, 600)
+    } else {
+      setTimeout(speakChunk, 80)
+    }
+  }
+
+  /* Har agent ka jawab, slot order me, naam ke saath — ek ke baad ek */
+  function speakAnswers(result) {
+    const items = []
+    ;(result.answers || []).forEach((a, i) => {
+      if (a && a.text) items.push({ name: agentName(i), text: a.text })
+    })
+    if (items.length === 0) {
+      setVoicePhaseBoth('speaking')
+      speakText('Koi model jawab nahi de paya, dobara bolo.', () => {
+        if (!voiceStopRef.current) startVoiceListening()
+      })
+      return
+    }
+    let idx = 0
+    const next = () => {
+      if (voiceStopRef.current) { setVoicePhaseBoth('idle'); setSpeakingName(''); return }
+      if (idx >= items.length) {
+        setSpeakingName('')
+        setVoicePhaseBoth('listening')
+        if (!voiceStopRef.current) startVoiceListening()
+        return
+      }
+      const item = items[idx++]
+      setSpeakingName(item.name)
+      setVoicePhaseBoth('speaking')
+      speakText(item.name + ' kehta hai: ' + item.text, next)
+    }
+    next()
+  }
+
+  async function processVoiceTurn(text) {
+    if (voiceStopRef.current) return
+    voiceProcRef.current = true
+    setVoicePhaseBoth('thinking')
+    setVoiceText(text)
+    const aiId = await startRun(text)
+    voiceProcRef.current = false
+    if (!aiId) {
+      if (!voiceStopRef.current) {
+        setVoicePhaseBoth('speaking')
+        speakText('Run shuru nahi ho paya, dobara bolo.', () => {
+          if (!voiceStopRef.current) startVoiceListening()
+        })
+      }
+      return
+    }
+    voiceMsgRef.current = aiId
+  }
+
+  function startVoiceListening() {
+    if (voiceStopRef.current || voiceProcRef.current) return
+    if (voiceRecRef.current) return
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition
+    if (!SR) {
+      setVoiceError('Is browser me live voice nahi chalti')
+      setVoicePhaseBoth('error')
+      return
+    }
+    try {
+      const rec = new SR()
+      rec.lang = 'hi-IN'
+      rec.continuous = true
+      rec.interimResults = true
+      voiceFinalRef.current = ''
+      let intentionalStop = false
+      rec.onresult = (ev) => {
+        let interim = ''
+        let gotFinal = false
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const r = ev.results[i]
+          if (r.isFinal) { voiceFinalRef.current += r[0].transcript; gotFinal = true }
+          else interim += r[0].transcript
+        }
+        setVoiceText((voiceFinalRef.current + ' ' + interim).trim())
+        if (gotFinal) {
+          const text = voiceFinalRef.current.trim()
+          intentionalStop = true
+          try { rec.stop() } catch (e) { /* ignore */ }
+          if (text) processVoiceTurn(text)
+          else if (!voiceStopRef.current) setTimeout(startVoiceListening, 300)
+        }
+      }
+      rec.onerror = (ev) => {
+        const err = ev && ev.error
+        if (err === 'aborted') return
+        if (err === 'not-allowed' || err === 'service-not-allowed') {
+          voiceRecRef.current = null
+          setVoiceError('Mic ki permission nahi mili — browser settings me allow karo.')
+          setVoicePhaseBoth('error')
+          return
+        }
+        voiceRecRef.current = null
+        if (!voiceStopRef.current && !voiceProcRef.current) setTimeout(startVoiceListening, err === 'network' ? 1000 : 500)
+      }
+      rec.onend = () => {
+        voiceRecRef.current = null
+        if (voiceStopRef.current || intentionalStop) return
+        if (voiceProcRef.current) return
+        if (voicePhaseRef.current === 'listening') setTimeout(startVoiceListening, 200)
+      }
+      voiceRecRef.current = rec
+      rec.start()
+      setVoicePhaseBoth('listening')
+    } catch (e) {
+      voiceRecRef.current = null
+      if (!voiceStopRef.current) setTimeout(startVoiceListening, 800)
+    }
+  }
+
+  function startVoice() {
+    if (!srSupported) {
+      setVoiceError('Is browser me live voice nahi chalti')
+      setVoicePhaseBoth('error')
+      setVoiceOn(true)
+      return
+    }
+    if (!keySaved) {
+      setRunError('Pehle Settings me key save karo.')
+      return
+    }
+    if (mode !== 'chat') setMode('chat')
+    voiceStopRef.current = false
+    setVoiceOn(true)
+    setVoiceError('')
+    setVoiceText('')
+    setSpeakingName('')
+    try { fetch(`${api}/health`).catch(() => {}) } catch (e) { /* ignore */ }
+    startVoiceListening()
+  }
+
+  function stopVoice() {
+    voiceStopRef.current = true
+    try { voiceRecRef.current?.stop() } catch (e) { /* ignore */ }
+    voiceRecRef.current = null
+    try { window.speechSynthesis?.cancel() } catch (e) { /* ignore */ }
+    setVoiceOn(false)
+    setVoicePhaseBoth('idle')
+    setSpeakingName('')
+    setVoiceText('')
+  }
+
+  function voiceStatusText() {
+    switch (voicePhase) {
+      case 'listening': return '👂 Sun raha hoon...'
+      case 'thinking': return '🤔 Agents soch rahe hain...'
+      case 'speaking': return speakingName ? `🔊 ${speakingName} bol raha hai...` : '🔊 Bol raha hai...'
+      case 'error': return 'Kuch ruk gaya'
+      default: return 'Bolo, main sun raha hoon...'
+    }
+  }
+
   /* ---------- Meta line: models + real latency (screenshot style) ---------- */
   function renderMeta(msg) {
     const job = msg.job
@@ -279,15 +575,16 @@ export default function MultiAgent({ api }) {
       })
     }
 
-    if (result && result.agents) {
-      result.agents.forEach((a) => {
-        lines.push({
-          text: (a.switched_from ? '🔀 ' : '') + a.model + ' · ' + fmtMs(a.latency_ms) + (a.switched_from ? ' (' + a.switched_from + ' ki jagah)' : ''),
-          ok: true,
-        })
-      })
-      ;(result.failed || []).forEach((f) => {
-        lines.push({ text: '❌ ' + f.model + ' — ' + (f.error || 'fail'), ok: false })
+    if (result && result.answers) {
+      result.answers.forEach((a, i) => {
+        if (a.text) {
+          lines.push({
+            text: (a.switched_from ? '🔀 ' : '') + agentName(i) + ' · ' + (a.used_model || a.model) + ' · ' + fmtMs(a.latency_ms) + (a.switched_from ? ' (' + a.switched_from + ' ki jagah)' : ''),
+            ok: true,
+          })
+        } else {
+          lines.push({ text: '❌ ' + agentName(i) + ' · ' + a.model + ' — ' + (a.error || 'fail'), ok: false })
+        }
       })
     } else {
       // Code / video mode — steps se models + latency nikalo
@@ -325,14 +622,14 @@ export default function MultiAgent({ api }) {
           {result.answers.map((a, i) => (
             <div key={i} className="ma-show-item">
               <div className="ma-show-head">
-                <span>{a.text ? '✅' : '❌'} {a.used_model || a.model}</span>
+                <span>{a.text ? '✅' : '❌'} {agentName(i)} · {a.used_model || a.model}</span>
                 <small className="muted">{fmtMs(a.latency_ms)}</small>
               </div>
               {a.switched_from && (
                 <p className="ma-note">🔀 {a.switched_from} fail hua → {a.used_model} se jawab mila</p>
               )}
               {a.text
-                ? <pre className="ma-step-text">{a.text}</pre>
+                ? <div className="ma-step-text" dangerouslySetInnerHTML={{ __html: mdToHtml(a.text) }} />
                 : <p className="ma-note">{a.error || 'fail'}</p>}
             </div>
           ))}
@@ -470,7 +767,7 @@ export default function MultiAgent({ api }) {
         <div className="ma-slots">
           {slots.map((s, i) => (
             <label key={i} className="ma-slot">
-              <span className="ma-slot-no">Agent {i + 1}</span>
+              <span className="ma-slot-no">{agentName(i)}</span>
               <select
                 className="ma-select"
                 value={s}
@@ -509,7 +806,7 @@ export default function MultiAgent({ api }) {
           <div className="ma-empty">
             <p className="ma-empty-title">🤖 Multi-Agent</p>
             <p className="muted">4 AI models milkar ek hi task karte hain — ek hi combined jawab milega.</p>
-            <p className="muted">Neeche task likho, mode chuno, bhej do.</p>
+            <p className="muted">Neeche task likho, mode chuno, bhej do — ya 🎙️ dabao to bol kar poochho, Agent A, B, C, D bol kar jawab denge.</p>
           </div>
         )}
         {messages.map((m) => (
@@ -570,8 +867,17 @@ export default function MultiAgent({ api }) {
         />
         <button
           type="button"
+          className="ma-mic"
+          onClick={startVoice}
+          disabled={!keySaved}
+          aria-label="Live Voice"
+        >
+          🎙️
+        </button>
+        <button
+          type="button"
           className="ma-send"
-          onClick={startRun}
+          onClick={() => startRun()}
           disabled={running || !keySaved || !task.trim()}
           aria-label="Bhejo"
         >
@@ -580,6 +886,42 @@ export default function MultiAgent({ api }) {
       </div>
       {!keySaved && <p className="muted ma-keyhint">Bhejne ke liye pehle Settings me key save karo.</p>}
       {runError && <p className="ma-error">{runError}</p>}
+
+      {/* ---------- Live Voice overlay ---------- */}
+      {voiceOn && (
+        <div className="live-overlay">
+          <div className="live-top">
+            <span className="live-title">🎙️ Multi Live Voice</span>
+            <button type="button" className="live-close" onClick={stopVoice} aria-label="Band karo">✕</button>
+          </div>
+          <div className={`live-orb ${voicePhase === 'listening' ? 'listening' : voicePhase === 'speaking' ? 'speaking' : voicePhase === 'thinking' ? 'thinking' : ''}`}>
+            {voicePhase === 'speaking' ? '🔊' : voicePhase === 'thinking' ? '🤔' : '🎙️'}
+          </div>
+          <div className="live-status">{voiceStatusText()}</div>
+          {voiceText && (
+            <div className="live-box">
+              <div className="live-box-label">Tumne kaha:</div>
+              <div className="live-box-text">{voiceText}</div>
+            </div>
+          )}
+          {speakingName && (
+            <div className="live-box live-reply-box">
+              <div className="live-box-label">Bol raha hai:</div>
+              <div className="live-box-text">{speakingName}</div>
+            </div>
+          )}
+          {voiceError && (
+            <div className="live-error">
+              <p>{voiceError}</p>
+            </div>
+          )}
+          <div className="live-controls">
+            <button type="button" className="live-hangup" onClick={stopVoice}>📞 Band karo</button>
+          </div>
+          <p className="live-note">Bol ke sawal poochho — Agent A, B, C, D bol kar jawab denge, ek ke baad ek. Chat mode me chalta hai.</p>
+          {!ttsSupported && <p className="live-note">Is browser me bol kar sunana nahi chalega — jawab text me dikhega.</p>}
+        </div>
+      )}
     </div>
   )
 }
