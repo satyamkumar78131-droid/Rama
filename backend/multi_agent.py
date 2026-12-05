@@ -516,7 +516,8 @@ def _run_chat(job, models, key, available=None, working_ids=None):
       try hota hai (max MAX_ALTERNATES). Slot khaali nahi chhoda jata.
     - Failed agents final ko block NAHI karte — jo chale unse final banta hai.
     - Sirf 1 jawab mile to synthesizer ka extra call nahi — wahi final hai.
-    - Synthesizer sabse FAST good model hota hai.
+    - JUDGE: sabse ACCURATE jawab jeetta hai (speed se nahi) — judge ko
+      model ke naam nahi dikhte (A/B/C/D), jeetne wala jawab VERBATIM final.
     Har answer ke saath real latency_ms milti hai."""
     task = job["task"]
     t_start = time.monotonic()
@@ -537,6 +538,11 @@ def _run_chat(job, models, key, available=None, working_ids=None):
             if nid in assigned or nid in seen:
                 continue
             seen.add(nid)
+            # Virtual router ('auto'/'fusion') pool me nahi — ye asli model
+            # nahi, router aksar Sonnet ko chun leta hai, isliye final
+            # hamesha Sonnet jaisa lagta tha.
+            if nid in ROUTER_MODEL_IDS:
+                continue
             low = mid.lower()
             if "gemini" in low or "google" in low:
                 continue
@@ -697,32 +703,72 @@ def _run_chat(job, models, key, available=None, working_ids=None):
         })
         return
 
-    # Synthesizer — sabse FAST good model combine karega
+    # JUDGE — sabse ACCURATE jawab jeetta hai, speed se nahi.
+    # Judge ko model ke naam NAHI dikhte (sirf A/B/C/D) — apna jawab
+    # pehchan ke chunne ka bias nahi. Jeetne wala jawab VERBATIM final
+    # hota hai, dobara likha nahi jata.
     good_sorted = sorted(good, key=lambda a: a["latency_ms"] if a["latency_ms"] is not None else 10 ** 9)
-    synth_model = good_sorted[0]["used_model"]
-    synth_step = _step(job, "Synthesizer — ek final jawab", synth_model)
-    combined = "\n\n".join(
-        "--- %s ---\n%s" % (a["used_model"], a["text"]) for a in good
+    judge_model = good_sorted[0]["used_model"]
+    judge_step = _step(job, "Judge — sabse accurate jawab chun raha hai", judge_model)
+    labels = ["A", "B", "C", "D", "E", "F", "G", "H"]
+    labelled = "\n\n".join(
+        "--- Answer %s ---\n%s" % (labels[i], a["text"]) for i, a in enumerate(good)
     )
-    synth_text, synth_err, synth_ms = _chat_once(
+    judge_text, judge_err, judge_ms = _chat_once(
         key,
-        synth_model,
+        judge_model,
         [
-            {"role": "system", "content": "You are the SYNTHESIZER agent. Below are answers from several AI models to the same question. Combine the best, most accurate parts into ONE final answer in the same language as the question. Do not invent facts. Keep it clear and complete."},
-            {"role": "user", "content": "Question: %s\n\nAnswers:\n%s\n\nGive ONE combined final answer." % (task, combined)},
+            {"role": "system", "content": "You are an impartial JUDGE. Below are answers from different AI models to the same question. Score each on factual accuracy, completeness, and clarity. Reply with ONLY JSON, nothing else: {\"best\": \"B\", \"reason\": \"one short sentence\"}. The labels are anonymous — do not guess which model wrote which."},
+            {"role": "user", "content": "Question: %s\n\nAnswers:\n%s\n\nWhich answer is the most accurate and complete? Reply ONLY with the JSON." % (task, labelled)},
         ],
-        max_tokens=1500,
-        timeout=SYNTH_TIMEOUT,
+        max_tokens=300,
+        temperature=0.2,
+        timeout=30,
     )
-    if synth_text:
-        _finish_step(synth_step, synth_text, "done", "", synth_ms)
-        final = synth_text
-        synth_note = "Final jawab %s ne milakar banaya." % synth_model
+    winner = None
+    reason = ""
+    if judge_text:
+        m = re.search(r'"best"\s*:\s*"([A-H])"', judge_text)
+        if m:
+            idx = labels.index(m.group(1))
+            if idx < len(good):
+                winner = good[idx]
+        rm = re.search(r'"reason"\s*:\s*"([^"]*)"', judge_text)
+        if rm:
+            reason = rm.group(1)
+    if winner is not None:
+        _finish_step(judge_step, judge_text, "done", "", judge_ms)
+        final = winner["text"]
+        final_note = "Best answer: %s ka jawab%s." % (
+            winner["used_model"], (" — " + reason) if reason else "")
     else:
-        _finish_step(synth_step, "", "failed", synth_err or "fail", synth_ms)
-        # Synthesizer fail ho to bhi kaam kharab nahi — sabse fast jawab ko final banao
-        final = good_sorted[0]["text"]
-        synth_note = "Synthesizer fail hua — %s ka jawab hi final hai." % good_sorted[0]["used_model"]
+        # Judge fail / parse nahi hua — purana tareeka: fastest model
+        # sabke best parts milakar ek final jawab banayega.
+        _finish_step(judge_step, "", "failed", judge_err or "parse fail", judge_ms)
+        synth_model = judge_model
+        synth_step = _step(job, "Synthesizer — ek final jawab", synth_model)
+        combined = "\n\n".join(
+            "--- %s ---\n%s" % (a["used_model"], a["text"]) for a in good
+        )
+        synth_text, synth_err, synth_ms = _chat_once(
+            key,
+            synth_model,
+            [
+                {"role": "system", "content": "You are the SYNTHESIZER agent. Below are answers from several AI models to the same question. Combine the best, most accurate parts into ONE final answer in the same language as the question. Do not invent facts. Keep it clear and complete."},
+                {"role": "user", "content": "Question: %s\n\nAnswers:\n%s\n\nGive ONE combined final answer." % (task, combined)},
+            ],
+            max_tokens=1500,
+            timeout=SYNTH_TIMEOUT,
+        )
+        if synth_text:
+            _finish_step(synth_step, synth_text, "done", "", synth_ms)
+            final = synth_text
+            final_note = "Judge fail hua — final jawab %s ne milakar banaya." % synth_model
+        else:
+            _finish_step(synth_step, "", "failed", synth_err or "fail", synth_ms)
+            # Synthesizer fail ho to bhi kaam kharab nahi — sabse fast jawab ko final banao
+            final = good_sorted[0]["text"]
+            final_note = "Judge + Synthesizer fail hue — %s ka jawab hi final hai." % good_sorted[0]["used_model"]
 
     _set_job(job, "done", result={
         "final": final,
@@ -730,7 +776,7 @@ def _run_chat(job, models, key, available=None, working_ids=None):
         "agents": agents_meta,
         "failed": failed_meta,
         "total_ms": total_ms,
-        "contributions": "Jawab: %s · kul %d ms · %s" % (contrib, total_ms, synth_note),
+        "contributions": "Jawab: %s · kul %d ms · %s" % (contrib, total_ms, final_note),
     })
 
 
