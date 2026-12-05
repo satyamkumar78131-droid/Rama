@@ -22,6 +22,7 @@ const MODES = [
   { id: 'code', icon: '💻', label: 'Code' },
   { id: 'chat', icon: '💬', label: 'Chat' },
   { id: 'video', icon: '🎬', label: 'Video' },
+  { id: 'group', icon: '👥', label: 'Group' },
 ]
 
 function loadKey() {
@@ -449,14 +450,13 @@ export default function MultiAgent({ api }) {
   }, [messages, voiceOn])
 
   /* Text mode me bhi final jawab bol kar sunao — AI Voice ON ho to.
-     (Wahi 'rama_voice' switch jo Chat tab ke More me hai; pehli baar ON mana jata hai.) */
+     (Wahi 'rama_voice' switch jo Chat tab ke More me hai; pehli baar ON mana jata hai.)
+     Group mode me saare agents ek ke baad ek bolte hain (ek bolega, baaki shaant). */
   useEffect(() => {
     if (voiceOn) return // live voice khula ho to wahi bolta hai
     const last = [...messages].reverse().find((m) => m.role === 'assistant' && m.status === 'done' && m.job && m.job.result)
     if (!last || autoSpokenRef.current.has(last.id)) return
-    if (last.mode !== 'chat') return
-    const final = last.job.result.final
-    if (!final) return
+    if (last.mode !== 'chat' && last.mode !== 'group') return
     let autoOn = true
     try {
       const v = localStorage.getItem('rama_voice')
@@ -465,7 +465,13 @@ export default function MultiAgent({ api }) {
     if (!autoOn) return
     autoSpokenRef.current.add(last.id)
     voiceStopRef.current = false
-    speakText(final, null)
+    if (last.mode === 'group') {
+      setSpeakingName('')
+      speakAnswers(last.job.result)
+    } else {
+      const final = last.job.result.final
+      if (final) speakText(final, null)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages, voiceOn])
 
@@ -683,7 +689,7 @@ export default function MultiAgent({ api }) {
       setRunError('Pehle Settings me key save karo.')
       return
     }
-    if (mode !== 'chat') setMode('chat')
+    if (mode !== 'chat' && mode !== 'group') setMode('chat')
     voiceStopRef.current = false
     setVoiceOn(true)
     setVoiceError('')
@@ -842,6 +848,34 @@ export default function MultiAgent({ api }) {
     }
     if (!result) return null
 
+    if (msg.mode === 'group') {
+      return (
+        <div>
+          <div className="ma-group">
+            {(result.answers || []).map((a, i) => (
+              a.text ? (
+                <div key={i} className="ma-group-msg">
+                  <div className="ma-group-head">
+                    <span className="ma-group-name" style={{ background: `hsl(${VOICE_AGENT_STYLE[i % VOICE_AGENT_STYLE.length].hue} 90% 52%)` }}>{agentName(i)}</span>
+                    <small className="muted">{a.used_model || a.model} · {fmtMs(a.latency_ms)}</small>
+                  </div>
+                  <div className="ma-group-text" dangerouslySetInnerHTML={{ __html: mdToHtml(a.text) }} />
+                </div>
+              ) : (
+                <div key={i} className="ma-group-msg">
+                  <div className="ma-group-head">
+                    <span className="ma-group-name" style={{ background: '#999' }}>{agentName(i)}</span>
+                    <small className="muted">{a.model} — {a.error || 'fail'}</small>
+                  </div>
+                </div>
+              )
+            ))}
+          </div>
+          {renderMeta(msg)}
+          {renderShow(msg)}
+        </div>
+      )
+    }
     if (msg.mode === 'chat') {
       return (
         <div>
@@ -963,6 +997,7 @@ export default function MultiAgent({ api }) {
           <div className="ma-empty">
             <p className="ma-empty-title">🤖 Multi-Agent</p>
             <p className="muted">4 AI models milkar ek hi task karte hain — ek hi combined jawab milega.</p>
+            <p className="muted">👥 Group mode me agents ek dusre ko sun kar, ek ke baad ek bolte hain — WhatsApp group jaisi baat-cheet.</p>
             <p className="muted">Neeche task likho, mode chuno, bhej do — ya 🎙️ dabao to bol kar poochho, Agent A, B, C, D bol kar jawab denge.</p>
           </div>
         )}
@@ -1015,7 +1050,9 @@ export default function MultiAgent({ api }) {
               ? 'Code task likho...'
               : mode === 'video'
                 ? 'Video idea likho...'
-                : 'Type a message...'
+                : mode === 'group'
+                  ? 'Group discussion — sawal likho...'
+                  : 'Type a message...'
           }
           value={task}
           onChange={(e) => setTask(e.target.value)}
@@ -1084,7 +1121,7 @@ export default function MultiAgent({ api }) {
           <div className="live-controls">
             <button type="button" className="live-hangup" onClick={stopVoice}>📞 Band karo</button>
           </div>
-          <p className="live-note">Bol ke sawal poochho — Agent A, B, C, D bol kar jawab denge, ek ke baad ek. Chat mode me chalta hai.</p>
+          <p className="live-note">Bol ke sawal poochho — Agent A, B, C, D bol kar jawab denge, ek ke baad ek. Chat / Group mode me chalta hai.</p>
           {!ttsSupported && <p className="live-note">Is browser me bol kar sunana nahi chalega — jawab text me dikhega.</p>}
         </div>
       )}
