@@ -197,6 +197,7 @@ export default function MultiAgent({ api }) {
   const voiceStopRef = useRef(false)
   const voiceMsgRef = useRef(null) // voice wale run ki ai msg id
   const voiceSpokenRef = useRef(new Set())
+  const autoSpokenRef = useRef(new Set()) // text mode me final sunaya ja chuka
   const voicePhaseRef = useRef('idle')
   const voiceFinalRef = useRef('')
   const voiceProcRef = useRef(false)
@@ -441,6 +442,27 @@ export default function MultiAgent({ api }) {
         if (!voiceStopRef.current) startVoiceListening()
       })
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages, voiceOn])
+
+  /* Text mode me bhi final jawab bol kar sunao — AI Voice ON ho to.
+     (Wahi 'rama_voice' switch jo Chat tab ke More me hai; pehli baar ON mana jata hai.) */
+  useEffect(() => {
+    if (voiceOn) return // live voice khula ho to wahi bolta hai
+    const last = [...messages].reverse().find((m) => m.role === 'assistant' && m.status === 'done' && m.job && m.job.result)
+    if (!last || autoSpokenRef.current.has(last.id)) return
+    if (last.mode !== 'chat') return
+    const final = last.job.result.final
+    if (!final) return
+    let autoOn = true
+    try {
+      const v = localStorage.getItem('rama_voice')
+      autoOn = v === null || v === '1'
+    } catch (e) { autoOn = true }
+    if (!autoOn) return
+    autoSpokenRef.current.add(last.id)
+    voiceStopRef.current = false
+    speakText(final, null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages, voiceOn])
 
@@ -792,6 +814,7 @@ export default function MultiAgent({ api }) {
       return (
         <div>
           <div className="ma-final-text" dangerouslySetInnerHTML={{ __html: mdToHtml(result.final) }} />
+          <button type="button" className="chip" onClick={() => { voiceStopRef.current = false; speakText(result.final, null) }}>🔊 Sunao</button>
           {renderMeta(msg)}
           {renderShow(msg)}
         </div>
