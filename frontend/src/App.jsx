@@ -5,6 +5,7 @@ import MultiAgent from './components/MultiAgent.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import VideoEditor from './components/VideoEditor.jsx'
 import LiveVoice from './components/LiveVoice.jsx'
+import { speakText, stopSpeaking } from './voice.js'
 
 // Vercel pe VITE_API_BASE_URL set karo (Render backend URL), local me localhost:8000
 const API = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
@@ -47,7 +48,14 @@ export default function App() {
   const [splash, setSplash] = useState(true) // SAIME-style startup animation, "RAMA" text
   const [splashLeaving, setSplashLeaving] = useState(false)
   const [liveOpen, setLiveOpen] = useState(false) // 🎙️ Live Baat full-screen view
-  const [voiceOn, setVoiceOn] = useState(() => loadStored('rama_voice'))
+  const [voiceOn, setVoiceOn] = useState(() => {
+    // Pehli baar ON hi rahe — satya chahta hai har jawab bol kar sunaya jaye.
+    // Jo pehle OFF kar chuka hai, uski pasand ('0') waisi hi rahegi.
+    try {
+      const v = localStorage.getItem('rama_voice')
+      return v === null ? true : v === '1'
+    } catch (e) { return true }
+  })
   const [wakeOn, setWakeOn] = useState(() => loadStored('rama_wakelock'))
   const [wakeSupported] = useState(() => {
     try { return 'wakeLock' in navigator } catch (e) { return false }
@@ -108,23 +116,9 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  /* ---------- AI Voice: jawab ko bol kar sunana ---------- */
-  function speakText(text) {
-    try {
-      if (!('speechSynthesis' in window)) return
-      window.speechSynthesis.cancel()
-      const u = new SpeechSynthesisUtterance(text)
-      u.rate = 1.0
-      const voices = window.speechSynthesis.getVoices() || []
-      const hi = voices.find((v) => v.lang && v.lang.toLowerCase().startsWith('hi'))
-      if (hi) u.voice = hi
-      window.speechSynthesis.speak(u)
-    } catch (e) {
-      /* voice na chale to chup-chaap rehne do */
-    }
-  }
-
-  // Naya assistant jawab aate hi bol do (agar AI Voice ON hai)
+  // Naya assistant jawab aate hi bol do (agar AI Voice ON hai).
+  // Bolna shared chunked speakText se hota hai — lamba jawab ek saath
+  // bolne pe Android Chrome me awaaz hi nahi aati, isliye tukdon me bolta hai.
   useEffect(() => {
     if (messages.length === 0) return
     const idx = messages.length - 1
@@ -172,9 +166,7 @@ export default function App() {
     const next = !voiceOn
     setVoiceOn(next)
     storeValue('rama_voice', next)
-    if (!next) {
-      try { window.speechSynthesis?.cancel() } catch (e) { /* ignore */ }
-    }
+    if (!next) stopSpeaking()
   }
 
   function toggleWake() {
@@ -189,7 +181,7 @@ export default function App() {
      fail hone par null — Live phir "dobara sun raha hoon" bolta hai. */
   async function sendMessage(text, modeOverride) {
     // Naya message bhejte hi bolna band karo
-    try { window.speechSynthesis?.cancel() } catch (e) { /* ignore */ }
+    stopSpeaking()
     const userMsg = { role: 'user', content: text }
     setMessages((prev) => [...prev, userMsg])
     setTyping(true)
