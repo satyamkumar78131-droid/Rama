@@ -1207,6 +1207,12 @@ body {
 .ma-final-text li { margin-bottom: 4px; }
 .ma-final-text h1, .ma-final-text h2, .ma-final-text h3 { margin: 10px 0 6px; font-size: 16px; }
 .ma-final-text code { background: rgba(0, 0, 0, 0.08); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
+.ma-step-text p { margin: 0 0 8px; }
+.ma-step-text p:last-child { margin-bottom: 0; }
+.ma-step-text ul, .ma-step-text ol { margin: 0 0 8px; padding-left: 20px; }
+.ma-step-text li { margin-bottom: 4px; }
+.ma-step-text h1, .ma-step-text h2, .ma-step-text h3 { margin: 10px 0 6px; font-size: 16px; }
+.ma-step-text code { background: rgba(0, 0, 0, 0.08); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
 
 .ma-code {
   white-space: pre-wrap;
@@ -1322,5 +1328,18 @@ body {
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
 }
 .ma-send:disabled { background: #b9c4bf; cursor: not-allowed; box-shadow: none; }
+.ma-mic {
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: 50%;
+  background: #fff;
+  color: #111;
+  font-size: 20px;
+  cursor: pointer;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+}
+.ma-mic:disabled { background: #e8e8e8; color: #999; cursor: not-allowed; box-shadow: none; }
 
 .ma-keyhint { padding: 0 16px 8px; }
