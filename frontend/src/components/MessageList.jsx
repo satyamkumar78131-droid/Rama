@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { speakText, stopSpeaking } from '../voice.js'
 
 /* RAMA ke jawab me **bold** / *italic* / list aate hain — plain text me
    ** dikhta tha. Pehle HTML escape karo (safe), phir markdown ko HTML banao. */
@@ -52,19 +53,18 @@ export function mdToHtml(text) {
 }
 
 
-/* 🔊 sunao / 📋 copy / 👍 like — har AI jawab ke neeche */
+/* 🔊 sunao / 📋 copy / 👍 like — har AI jawab ke neeche.
+   Sunana shared chunked speakText se — lamba jawab ek saath bolne pe
+   Android Chrome me awaaz hi nahi aati, isliye tukdon me bolta hai. */
 function Actions({ text }) {
   const [liked, setLiked] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [speaking, setSpeaking] = useState(false)
 
   function speak() {
-    try {
-      if (!('speechSynthesis' in window)) return
-      window.speechSynthesis.cancel()
-      window.speechSynthesis.speak(new SpeechSynthesisUtterance(text))
-    } catch (e) {
-      /* voice na chale to chup-chaap rehne do */
-    }
+    if (speaking) { stopSpeaking(); setSpeaking(false); return }
+    setSpeaking(true)
+    speakText(text, () => setSpeaking(false))
   }
 
   async function copy() {
@@ -84,7 +84,7 @@ function Actions({ text }) {
 
   return (
     <div className="actions">
-      <button type="button" onClick={speak} title="Sunao">🔊</button>
+      <button type="button" onClick={speak} title="Sunao">{speaking ? '🔇' : '🔊'}</button>
       <button type="button" onClick={copy} title="Copy karo">{copied ? '✅' : '📋'}</button>
       <button
         type="button"
