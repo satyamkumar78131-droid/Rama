@@ -986,6 +986,42 @@ def _run_video(job, models, key, aspect_ratio, duration):
 
 # ---------------------------------------------------------------- runner
 
+def _save_multi_memory(job):
+    """Memory saver: multi-agent ki baat-cheet bhi permanent yaad (Supabase)
+    me save karo — normal Chat ki tarah. DB fail ho to job ko kuch nahi hoga."""
+    try:
+        from database import Conversation, Message, SessionLocal
+    except Exception:
+        return
+    try:
+        mode = job.get("mode")
+        result = job.get("result") or {}
+        task = (job.get("task") or "").strip()
+        if not task:
+            return
+        if mode == "chat":
+            answer = (result.get("final") or "").strip()
+        elif mode == "code":
+            answer = (result.get("code") or "").strip()
+        else:
+            return  # video ka text jawab nahi hota
+        if not answer:
+            return
+        db = SessionLocal()
+        try:
+            conv = Conversation(title="[Multi] " + task[:50])
+            db.add(conv)
+            db.commit()
+            db.refresh(conv)
+            db.add(Message(conversation_id=conv.id, role="user", content=task))
+            db.add(Message(conversation_id=conv.id, role="assistant", content=answer))
+            db.commit()
+        finally:
+            db.close()
+    except Exception:
+        return
+
+
 def _run_job(job, models, key, aspect_ratio, duration):
     """Background thread — mode ke hisaab se pipeline chalao. Key yahan
     sirf local variable hai; job record me kabhi save nahi hoti."""
@@ -1027,6 +1063,9 @@ def _run_job(job, models, key, aspect_ratio, duration):
             _run_video(job, final_models, key, aspect_ratio, duration)
         else:
             _set_job(job, "error", error="Galat mode.")
+        # Memory saver: done hua to baat-cheet permanent yaad me save karo
+        if job.get("status") == "done":
+            _save_multi_memory(job)
     except Exception as e:
         _set_job(job, "error", error="Multi-agent run ruk gaya: " + _scrub(str(e), key))
     finally:
