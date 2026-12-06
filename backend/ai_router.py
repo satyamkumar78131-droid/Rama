@@ -58,6 +58,13 @@ QWEN_SYSTEM = (
     "Answer accurately in Hindi, English or Hinglish."
 )
 
+# Koi specific model chuna ho to use "Rama" mat banao — model khud ki
+# pehchan se jawab de (user ki demand: "jo model uske answers").
+NEUTRAL_SYSTEM = (
+    "You are a helpful AI assistant. "
+    "Answer accurately in Hindi, English or Hinglish."
+)
+
 SYSTEM_PROMPT = (
     "You are Rama, a helpful AI assistant. "
     "Think step by step. "
@@ -263,9 +270,10 @@ class AIRouter:
         self._last_gemini_error = last_err
         return None
 
-    def _ask_qwen(self, prompt: str):
+    def _ask_qwen(self, prompt: str, system: str = None):
         """Qwen3.8-27B se jawab lo (Groq free tier); fail ho ya token na ho to None
-        (wajah _last_qwen_error me)."""
+        (wajah _last_qwen_error me). system=None -> RAMA identity (auto mode);
+        system diya ho to wahi system message jata hai (picked-model mode)."""
         token = get_groq_token()
         if not token:
             self._last_qwen_error = "no token"
@@ -273,7 +281,7 @@ class AIRouter:
         body = {
             "model": QWEN_MODEL,
             "messages": [
-                {"role": "system", "content": QWEN_SYSTEM},
+                {"role": "system", "content": system or QWEN_SYSTEM},
                 {"role": "user", "content": prompt},
             ],
             "max_tokens": 300,
@@ -319,15 +327,17 @@ class AIRouter:
             self._last_qwen_error = self._safe_err(e)
             return None
 
-    def _ask_freellmapi(self, key: str, model: str, prompt: str):
+    def _ask_freellmapi(self, key: str, model: str, prompt: str, system: str = None):
         """FreeLLMAPI hub se ek model se jawab lo (Chat tab ka picked model);
-        fail ho to None. Key kabhi log nahi hoti — yahan kuch log hota hi nahi."""
+        fail ho to None. Key kabhi log nahi hoti — yahan kuch log hota hi nahi.
+        system=None -> RAMA identity; system diya ho to model apni pehchan se
+        jawab deta hai (picked-model mode)."""
         if not key or not model:
             return None
         body = {
             "model": model,
             "messages": [
-                {"role": "system", "content": QWEN_SYSTEM},
+                {"role": "system", "content": system or QWEN_SYSTEM},
                 {"role": "user", "content": prompt},
             ],
             "max_tokens": 300,
@@ -351,12 +361,15 @@ class AIRouter:
         except Exception:
             return None
 
-    def _ask_brain(self, prompt: str, model: str = "auto", freellm_key: str = None):
+    def _ask_brain(self, prompt: str, model: str = "auto", freellm_key: str = None,
+                   system: str = None):
         """Brain — (answer_or_None, model_used_or_None).
         model="auto" (Best/autofall): Qwen pehle, phir Gemini (EXISTING behavior).
         Specific model: pehle wahi try karo; fail ho to auto chain (autofall).
         Jo model abhi fail hua, use auto chain me dobara try nahi karte.
-        model_used HAMESHA asli model id hai jisne jawab diya."""
+        model_used HAMESHA asli model id hai jisne jawab diya.
+        system: picked-model mode me neutral system (model apni pehchan se
+        jawab de); None -> RAMA identity (auto mode)."""
         self._last_freellm_error = None
         want = (model or "auto").strip()
         tried_qwen = False
@@ -365,7 +378,7 @@ class AIRouter:
             base = want.lower().split("/")[-1]
             if base == "qwen3.8-27b":
                 tried_qwen = True
-                ans = self._ask_qwen(prompt)
+                ans = self._ask_qwen(prompt, system=system)
                 if ans:
                     return ans, QWEN_MODEL
             elif base in GEMINI_MODELS:
@@ -374,7 +387,7 @@ class AIRouter:
                 if ans:
                     return ans, base
             elif freellm_key:
-                ans = self._ask_freellmapi(freellm_key, want, prompt)
+                ans = self._ask_freellmapi(freellm_key, want, prompt, system=system)
                 if ans:
                     return ans, want
             else:
@@ -383,7 +396,7 @@ class AIRouter:
                 self._last_freellm_error = "no freellm key"
         # Auto chain: Qwen pehle (agar abhi try nahi hua), phir Gemini.
         if not tried_qwen:
-            ans = self._ask_qwen(prompt)
+            ans = self._ask_qwen(prompt, system=system)
             if ans:
                 return ans, QWEN_MODEL
         ans, used = self._ask_gemini(prompt, skip=tried_gemini)
@@ -416,22 +429,30 @@ class AIRouter:
         """Sawal ka jawab do -> {answer, sources, brain, model_used, debug?}.
         mode: fast | deep. model: "auto" (Best/autofall — Qwen pehle) ya koi
         model id (pehle wahi, fail ho to autofall). freellm_key: FreeLLMAPI
-        unified key (header se aati hai, kabhi save nahi hoti)."""
+        unified key (header se aati hai, kabhi save nahi hoti).
+        Picked model: koi fixed RAMA text / memory shortcut / web snippet
+        nahi — model khud apni pehchan se jawab deta hai (neutral prompt)."""
         question = (question or "").strip()
         if not question:
             return {"answer": "Kuch poochho to sahi! 😊", "sources": []}
-        system_prompt = DEEP_PROMPT if mode == "deep" else FAST_PROMPT
+        # Picked model (Best nahi): model khud jawab de — koi fixed RAMA text
+        # nahi, koi memory shortcut nahi, aur "You are RAMA" prompt bhi nahi.
+        picked = bool(model) and model.strip().lower() != "auto"
+        system_prompt = (
+            NEUTRAL_SYSTEM if picked
+            else (DEEP_PROMPT if mode == "deep" else FAST_PROMPT)
+        )
 
-        # 1a. AI ka naam poochh raha hai
-        if _is_ai_name_question(question):
+        # 1a. AI ka naam poochh raha hai (sirf auto mode me fixed jawab)
+        if not picked and _is_ai_name_question(question):
             return {"answer": "Main Rama hoon. 😊 Tumhara AI dost!", "sources": []}
 
         # 1a2. RAMA ko kisne banaya — fixed jawab, warna Qwen/Gemini alag-alag batate hain
-        if _is_creator_question(question):
+        if not picked and _is_creator_question(question):
             return {"answer": "Mujhe Satya ne banaya hai — main RAMA, unka AI assistant hoon. 😊", "sources": []}
 
         # 1b. User ka naam — memory se, kabhi web search nahi
-        if _is_user_name_question(question):
+        if not picked and _is_user_name_question(question):
             mem = get_memory(db, "user_name")
             if mem:
                 return {"answer": f"Tumhara naam {mem.value} hai. 😊", "sources": []}
@@ -441,23 +462,26 @@ class AIRouter:
             }
 
         # 1c. Natural greeting — friendly reply, no web search, no Gemini
-        if _is_greeting(question):
+        # (sirf auto mode; picked model khud greeting ka jawab dega)
+        if not picked and _is_greeting(question):
             return {
                 "answer": "Hello! 👋 Kaise ho? Batao, main tumhari kya madad kar sakta hoon?",
                 "sources": [],
             }
 
         # 2. Personal memory pehle — >= 2 content words match ho to seedha wahi jawab
-        try:
-            memories = search_memories(db, question)
-        except Exception:
-            memories = []
-        q_words = set(content_words(question))
-        for mem in memories:
-            hay_words = set(content_words(f"{mem.key} {mem.value}"))
-            overlap = q_words & hay_words
-            if len(overlap) >= 2:
-                return {"answer": _clean_answer(mem.value), "sources": []}
+        # (sirf auto mode; picked model khud jawab dega, memory se nahi)
+        if not picked:
+            try:
+                memories = search_memories(db, question)
+            except Exception:
+                memories = []
+            q_words = set(content_words(question))
+            for mem in memories:
+                hay_words = set(content_words(f"{mem.key} {mem.value}"))
+                overlap = q_words & hay_words
+                if len(overlap) >= 2:
+                    return {"answer": _clean_answer(mem.value), "sources": []}
 
         # 3. Current/factual sawal — web search
         sources = []
@@ -479,13 +503,16 @@ class AIRouter:
                     "Answer ONLY from the search results above. "
                     "If the search results do not contain the answer, say you don't know.",
                     model=model, freellm_key=freellm_key,
+                    system=NEUTRAL_SYSTEM if picked else None,
                 )
                 if brain_answer:
                     return self._brain_out(brain_answer, sources, model_used)
-                # Brain nahi chala to seedha web snippet do
-                first = results[0].get("snippet", "").strip()
-                if first:
-                    return {"answer": _clean_answer(first), "sources": sources}
+                # Brain nahi chala to seedha web snippet do (sirf auto mode;
+                # picked mode me snippet nahi — aage brain dobara try hoga)
+                if not picked:
+                    first = results[0].get("snippet", "").strip()
+                    if first:
+                        return {"answer": _clean_answer(first), "sources": sources}
 
         # 4. Warna brain se jawab (Qwen pehle, Gemini fallback)
         history_text = ""
@@ -506,11 +533,25 @@ class AIRouter:
             f"Question: {question}\n\n"
             "Answer in the same language as the question (Hindi/Hinglish/English)."
         )
-        brain_answer, model_used = self._ask_brain(prompt, model=model, freellm_key=freellm_key)
+        brain_answer, model_used = self._ask_brain(
+            prompt, model=model, freellm_key=freellm_key,
+            system=NEUTRAL_SYSTEM if picked else None,
+        )
         if brain_answer:
             return self._brain_out(brain_answer, sources, model_used)
 
         # 5. Last fallback — web search ya imaandaar "nahi pata"
+        # Picked mode: chuna hua model + autofall sab fail — koi snippet nahi,
+        # saaf batao ki model nahi chala.
+        if picked:
+            debug = {"qwen": self._last_qwen_error, "gemini": self._last_gemini_error}
+            if self._last_freellm_error:
+                debug["freellm"] = self._last_freellm_error
+            return {
+                "answer": "Ye model abhi jawab nahi de pa raha. Dobara try karo, ya Best (auto) pe wapas jao!",
+                "sources": [],
+                "debug": debug,
+            }
         if not sources:
             try:
                 sources = web_search(question)
