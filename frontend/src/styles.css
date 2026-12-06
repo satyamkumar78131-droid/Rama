@@ -1358,3 +1358,162 @@ body {
 .ma-group-text code { background: rgba(0, 0, 0, 0.08); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
 
 .ma-keyhint { padding: 0 16px 8px; }
+
+/* ---------- Chat Models picker (bottom sheet) ---------- */
+.model-pill {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 55vw;
+  padding: 9px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  background: rgba(255, 255, 255, 0.92);
+  color: #111;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+  flex-shrink: 0;
+}
+
+.model-pill-star { color: #075e54; font-size: 15px; line-height: 1; }
+.model-pill-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.35);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.model-sheet {
+  width: 100%;
+  max-width: 560px;
+  max-height: 82vh;
+  max-height: 82dvh;
+  background: #fff;
+  border-radius: 22px 22px 0 0;
+  box-shadow: 0 -8px 32px rgba(0, 0, 0, 0.2);
+  display: flex;
+  flex-direction: column;
+  padding: 8px 16px calc(16px + env(safe-area-inset-bottom));
+  animation: sheet-up 0.25s ease;
+}
+
+@keyframes sheet-up {
+  from { transform: translateY(40px); opacity: 0.6; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+.sheet-grip {
+  width: 40px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.18);
+  margin: 4px auto 10px;
+  flex-shrink: 0;
+}
+
+.sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+  flex-shrink: 0;
+}
+
+.sheet-head h2 { font-size: 20px; font-weight: 700; }
+
+.sheet-close {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: none;
+  background: #f0efe9;
+  color: #111;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.best-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  text-align: left;
+  background: #f0efe9;
+  border: 1px solid transparent;
+  border-radius: 16px;
+  padding: 14px;
+  cursor: pointer;
+  margin-bottom: 12px;
+  flex-shrink: 0;
+}
+
+.best-card.selected { background: #e3f2ec; border-color: #00a884; }
+
+.best-icon { color: #075e54; flex-shrink: 0; display: flex; }
+.best-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.best-text b { font-size: 16px; color: #111; }
+.best-text small { font-size: 13px; color: #667085; }
+
+.check-icon { color: #075e54; flex-shrink: 0; }
+
+.model-list {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.model-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  padding: 13px 4px;
+  cursor: pointer;
+  color: #111;
+}
+
+.model-row:last-child { border-bottom: none; }
+.model-row.selected { background: #eef7f2; }
+.model-row.locked { color: #98a2ad; cursor: not-allowed; }
+
+.model-ava {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: #eef2f0;
+  color: #075e54;
+  font-weight: 700;
+  font-size: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.model-row.locked .model-ava { background: #f0efe9; color: #98a2ad; }
+
+.model-name { flex: 1; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.lock-icon { color: #98a2ad; flex-shrink: 0; }
+
+.sheet-status { padding: 12px 4px; }
+.sheet-note { padding: 10px 4px 0; }
+
+/* "via <model>" — kis model ne jawab diya (AI bubble ke neeche) */
+.via-tag { font-size: 11px; color: #667085; margin-top: 6px; }
