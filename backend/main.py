@@ -18,7 +18,7 @@ from typing import Optional
 import os
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -54,6 +54,7 @@ class ChatRequest(BaseModel):
     message: str
     conversation_id: Optional[int] = None
     mode: str = "fast"  # "fast" (default) ya "deep" (step-by-step reasoning)
+    model: str = "auto"  # "auto" (Best/autofall — Qwen pehle) ya koi model id
 
 
 class RememberRequest(BaseModel):
@@ -73,7 +74,8 @@ def health():
 
 
 @app.post("/chat")
-def chat(req: ChatRequest, db: Session = Depends(get_db)):
+def chat(req: ChatRequest, db: Session = Depends(get_db),
+         x_freellm_key: str = Header(default="")):
     message = sanitize_input(req.message)
     if not message:
         raise HTTPException(status_code=400, detail="Message khali hai.")
@@ -114,10 +116,14 @@ def chat(req: ChatRequest, db: Session = Depends(get_db)):
         history = []
 
     # AI se jawab (mode: fast = seedha short jawab, deep = step-by-step detail)
+    # model: "auto" (Best/autofall — Qwen pehle) ya picker se chuna model.
+    # FreeLLMAPI key header se aati hai, kahin save nahi hoti.
     mode = (req.mode or "fast").lower()
     if mode not in ("fast", "deep"):
         mode = "fast"
-    result = router.answer(message, db, history=history, mode=mode)
+    result = router.answer(message, db, history=history, mode=mode,
+                           model=(req.model or "auto"),
+                           freellm_key=(x_freellm_key or "").strip() or None)
     # Safety net: router kabhi None/dict-ke-bina na laute — warna 500 aata hai
     if not isinstance(result, dict):
         result = {
@@ -127,12 +133,13 @@ def chat(req: ChatRequest, db: Session = Depends(get_db)):
     answer = result.get("answer", "")
     sources = result.get("sources", [])
     brain = result.get("brain")  # 'qwen' | 'gemini' | None (local/memory/web jawab pe None)
+    model_used = result.get("model_used")  # asli model id jisne jawab diya
     debug = result.get("debug")  # sirf "nahi pata" jawab pe — brain fail hone ki wajah
 
     db.add(Message(conversation_id=conv.id, role="assistant", content=answer))
     db.commit()
 
-    return {"answer": answer, "sources": sources, "conversation_id": conv.id, "mode": mode, "brain": brain, "debug": debug}
+    return {"answer": answer, "sources": sources, "conversation_id": conv.id, "mode": mode, "brain": brain, "debug": debug, "model_used": model_used}
 
 
 # Photo upload ke liye image types (Gemini vision se describe hoti hai)
