@@ -37,6 +37,8 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import List, Optional
 
+from security import get_api_key, get_groq_token
+
 router = APIRouter(prefix="/multi-agent", tags=["multi-agent"])
 
 FREELLM_BASE = os.getenv(
@@ -1194,6 +1196,139 @@ def list_models(x_freellm_key: str = Header(default="")):
             "total": info.get("total", len(models)),
             "hidden": info.get("hidden", 0),
             "hidden_by_reason": info.get("hidden_by_reason", {})}
+
+
+# ---------------------------------------------------------------- chat models
+# Chat tab ka "Models" picker (screenshot wali bottom sheet) ke liye.
+# List hamesha LIVE keys se banti hai — koi fake naam hardcode nahi.
+# Sources: (i) FreeLLMAPI /v1/models (unified key, header se aati hai),
+# (ii) direct routes — Groq Qwen + Gemini (server env keys).
+# Key header me aati hai, kahin save nahi hoti, log me kabhi nahi aati.
+# Router ids (auto/fusion), Google models (FreeLLMAPI route se
+# region-blocked) aur non-chat models (guard/safety/tts/whisper/...)
+# list me aate hi nahi. Paid-risk models (Claude / GPT-4/5) locked
+# dikhte hain, unse call kabhi nahi hoti.
+
+_CHAT_NON_CHAT = ("guard", "safety", "tts", "whisper", "embedding", "translate", "parse")
+_CHAT_GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"]
+# ai_router.GEMINI_MODELS wahi list hai — yahan duplicate hai taaki
+# multi_agent ai_router par depend na kare.
+
+
+def _chat_display_name(mid: str) -> str:
+    """Model id se dikhane wala naam — sirf prettify, koi fake naam nahi.
+    'gpt-oss-120b' -> 'GPT OSS 120B'; 'glm-5.3-flash' -> 'GLM 5.3 Flash'."""
+    s = str(mid or "").strip()
+    if "/" in s:
+        s = s.split("/")[-1]
+    out = []
+    for p in s.split("-"):
+        if not p:
+            continue
+        if re.match(r"^\d+(\.\d+)?$", p):
+            out.append(p)
+        elif re.match(r"^\d+[a-z]$", p):
+            out.append(p.upper())
+        elif len(p) <= 3:
+            out.append(p.upper())
+        else:
+            out.append(p[:1].upper() + p[1:])
+    return " ".join(out) or s
+
+
+def _chat_is_paid(norm_id: str) -> bool:
+    """Paid-risk model — Claude / GPT-4 / GPT-5 (no-paid rule: kabhi call mat karo)."""
+    return (
+        norm_id.startswith("claude")
+        or norm_id.startswith("gpt-4")
+        or norm_id.startswith("gpt-5")
+    )
+
+
+def _chat_skip_item(norm_id: str) -> bool:
+    """List me aana hi nahi chahiye: router, Google (FreeLLMAPI route se
+    region-blocked), non-chat model."""
+    if norm_id in ROUTER_MODEL_IDS:
+        return True
+    if norm_id.startswith("gemini-") or norm_id.startswith("gemma-"):
+        return True
+    for bad in _CHAT_NON_CHAT:
+        if bad in norm_id:
+            return True
+    return False
+
+
+@router.get("/chat-models")
+def list_chat_models(x_freellm_key: str = Header(default="")):
+    """Chat tab ke Models picker ke liye model list.
+    {models: [{id, name, provider, locked, reason?}]}.
+    Order: Qwen pehle, baaki provider phir naam se sorted.
+    Key optional hai — na ho to sirf direct routes (server env keys) milte hain;
+    key bhi na ho aur koi direct route bhi na chale to list khaali hoti hai
+    (frontend key ka note dikhata hai)."""
+    key = (x_freellm_key or "").strip()
+    models = []
+    seen = set()
+
+    def _add(mid, provider, locked, reason=None):
+        nid = _norm_model_id(mid)
+        if not nid or nid in seen:
+            return
+        seen.add(nid)
+        m = {"id": mid, "name": _chat_display_name(mid),
+             "provider": provider, "locked": bool(locked)}
+        if reason:
+            m["reason"] = reason
+        models.append(m)
+
+    # (ii) Direct routes pehle — Qwen (Groq), Gemini (direct key).
+    groq_ok = bool(get_groq_token())
+    _add("qwen/qwen3.8-27b", "groq", not groq_ok,
+         None if groq_ok else "no_key")
+    gemini_ok = bool(get_api_key())
+    for gid in _CHAT_GEMINI_MODELS:
+        _add(gid, "gemini", not gemini_ok,
+             None if gemini_ok else "no_key")
+
+    # (i) FreeLLMAPI models (key ho to hi).
+    freellm_error = None
+    if key:
+        items, err = _list_model_items(key, timeout=75)
+        if err:
+            freellm_error = err
+        elif items:
+            for m in items:
+                if not isinstance(m, dict) or not m.get("id"):
+                    continue
+                mid = str(m["id"])
+                nid = _norm_model_id(mid)
+                if _chat_skip_item(nid):
+                    continue
+                if _chat_is_paid(nid):
+                    _add(mid, str(m.get("owned_by") or ""), True, "paid")
+                    continue
+                if m.get("available") is True:
+                    _add(mid, str(m.get("owned_by") or ""), False)
+                else:
+                    _add(mid, str(m.get("owned_by") or ""), True,
+                         str(m.get("unavailable_reason") or "unknown"))
+
+    # Qwen pehle, baaki provider phir naam se sorted.
+    qwen_first = [m for m in models if _norm_model_id(m["id"]) == "qwen3.8-27b"]
+    rest = [m for m in models if _norm_model_id(m["id"]) != "qwen3.8-27b"]
+    rest.sort(key=lambda m: (str(m.get("provider") or "").lower(),
+                             str(m.get("name") or "").lower()))
+    models = qwen_first + rest
+
+    # Key bhi nahi aur koi direct route bhi nahi chal raha — khaali list
+    # (frontend Settings me key daalne ka note dikhata hai).
+    if not key and not any(not m["locked"] for m in models):
+        models = []
+
+    out = {"models": models}
+    if freellm_error:
+        out["error"] = freellm_error
+    return out
 
 
 @router.post("/run")
