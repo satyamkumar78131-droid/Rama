@@ -53,6 +53,20 @@ export function mdToHtml(text) {
 }
 
 
+/* "via <model>" tag — kis model ne jawab diya (model_used, warna brain). */
+function prettyModel(m) {
+  if (!m) return ''
+  const s = String(m)
+  return s.includes('/') ? s.split('/').pop() : s
+}
+
+function prettyBrain(b) {
+  if (b === 'qwen') return 'Qwen'
+  if (b === 'gemini') return 'Gemini'
+  return b || ''
+}
+
+
 /* 🔊 sunao / 📋 copy / 👍 like — har AI jawab ke neeche.
    Sunana shared chunked speakText se — lamba jawab ek saath bolne pe
    Android Chrome me awaaz hi nahi aati, isliye tukdon me bolta hai. */
@@ -134,6 +148,9 @@ export default function MessageList({ messages, typing }) {
             {m.image && <img src={m.image} alt="Photo" className="bubble-img" />}
             {m.content ? <div className="bubble-text" dangerouslySetInnerHTML={{ __html: mdToHtml(m.content) }} /> : null}
             {m.role === 'assistant' && <Actions text={m.content} />}
+            {m.role === 'assistant' && (m.model_used || m.brain) && (
+              <div className="via-tag">via {prettyModel(m.model_used) || prettyBrain(m.brain)}</div>
+            )}
             {m.sources && m.sources.length > 0 && (
               <div className="sources">
                 {m.sources.map((s, j) => (
