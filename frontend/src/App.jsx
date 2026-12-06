@@ -57,6 +57,16 @@ export default function App() {
     } catch (e) { return true }
   })
   const [wakeOn, setWakeOn] = useState(() => loadStored('rama_wakelock'))
+  // Chat Models picker — 'auto' = Best (autofall, Qwen pehle).
+  const [chatModel, setChatModel] = useState(() => {
+    try { return localStorage.getItem('rama_chat_model') || 'auto' } catch (e) { return 'auto' }
+  })
+  const [modelsOpen, setModelsOpen] = useState(false)
+  const [chatModels, setChatModels] = useState([])
+  const [modelsLoading, setModelsLoading] = useState(false)
+  const [modelsError, setModelsError] = useState('')
+  const [modelsLoaded, setModelsLoaded] = useState(false)
+  const [hasFreellmKey, setHasFreellmKey] = useState(false)
   const [wakeSupported] = useState(() => {
     try { return 'wakeLock' in navigator } catch (e) { return false }
   })
@@ -176,6 +186,65 @@ export default function App() {
     storeValue('rama_wakelock', next)
   }
 
+  /* ---------- Chat Models picker: live list, Best (auto) upar ----------
+     List backend se aati hai (FreeLLMAPI key + direct Qwen/Gemini) — koi
+     naam hardcode nahi. Key sirf header me jati hai, kahin save nahi hoti. */
+  function modelLabel(id) {
+    if (!id || id === 'auto') return 'Best'
+    const m = chatModels.find((x) => x.id === id)
+    return m ? m.name : id.split('/').pop()
+  }
+
+  async function fetchChatModels() {
+    setModelsLoading(true)
+    setModelsError('')
+    try {
+      let key = ''
+      try { key = localStorage.getItem('rama_freellm_key') || '' } catch (e) {}
+      setHasFreellmKey(!!key)
+      const headers = {}
+      if (key) headers['X-Freellm-Key'] = key
+      const res = await fetch(`${API}/multi-agent/chat-models`, { headers })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setModelsError(data.detail || 'Model list nahi mili.')
+        setChatModels([])
+        return
+      }
+      const list = Array.isArray(data.models) ? data.models : []
+      setChatModels(list)
+      setModelsLoaded(true)
+      if (data.error) setModelsError(data.error)
+      // Saved model list me nahi hai (retired) to Best pe wapas
+      if (chatModel !== 'auto' && list.length > 0 && !list.some((m) => m.id === chatModel)) {
+        setChatModel('auto')
+        try { localStorage.setItem('rama_chat_model', 'auto') } catch (e) {}
+      }
+    } catch (e) {
+      setModelsError('Backend se connect nahi ho pa raha — dobara try karo.')
+      setChatModels([])
+    } finally {
+      setModelsLoading(false)
+    }
+  }
+
+  function pickModel(id) {
+    setChatModel(id)
+    try { localStorage.setItem('rama_chat_model', id) } catch (e) {}
+    setModelsOpen(false)
+  }
+
+  function openModels() {
+    setModelsOpen(true)
+    if (!modelsLoaded) fetchChatModels()
+  }
+
+  // Saved model 'auto' nahi hai to uska naam dikhane ke liye list ek baar lao
+  useEffect(() => {
+    if (chatModel !== 'auto' && !modelsLoaded) fetchChatModels()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   /* modeOverride: Live Baat hamesha 'fast' bhejta hai (tez jawab ke liye).
      Jawab ka text return karta hai (string) taaki Live use bol sake;
      fail hone par null — Live phir "dobara sun raha hoon" bolta hai. */
@@ -188,12 +257,16 @@ export default function App() {
     try {
       // Render free tier kabhi-kabhi ek request drop kar deta hai — ek baar 2s ruk ke dobara try karo
       let res, data
+      let freellmKey = ''
+      try { freellmKey = localStorage.getItem('rama_freellm_key') || '' } catch (e) {}
+      const chatHeaders = { 'Content-Type': 'application/json' }
+      if (freellmKey) chatHeaders['X-Freellm-Key'] = freellmKey
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           res = await fetch(`${API}/chat`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ message: text, conversation_id: conversationId, mode: modeOverride || mode }),
+            headers: chatHeaders,
+            body: JSON.stringify({ message: text, conversation_id: conversationId, mode: modeOverride || mode, model: chatModel }),
           })
           data = await res.json()
           break
@@ -205,7 +278,7 @@ export default function App() {
       if (res.ok) {
         setMessages((prev) => [
           ...prev,
-          { role: 'assistant', content: data.answer, sources: data.sources || [] },
+          { role: 'assistant', content: data.answer, sources: data.sources || [], model_used: data.model_used || null, brain: data.brain || null },
         ])
         if (data.conversation_id) setConversationId(data.conversation_id)
         loadSidebar()
@@ -332,6 +405,12 @@ export default function App() {
           ☰
           {hasHistory && <span className="ham-dot" />}
         </button>
+        {tab === 'chat' && (
+          <button type="button" className="model-pill" onClick={openModels} aria-label="Model chunno">
+            <span className="model-pill-star">✦</span>
+            <span className="model-pill-name">{modelLabel(chatModel)}</span>
+          </button>
+        )}
       </header>
 
       <main className="chat">
@@ -472,6 +551,60 @@ export default function App() {
           />
         </div>
       </div>
+
+      {modelsOpen && (
+        <div className="sheet-backdrop" onClick={() => setModelsOpen(false)}>
+          <div className="model-sheet" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Models">
+            <div className="sheet-grip" />
+            <div className="sheet-head">
+              <h2>Models</h2>
+              <button type="button" className="sheet-close" onClick={() => setModelsOpen(false)} aria-label="Band karo">
+                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" fill="none" /></svg>
+              </button>
+            </div>
+            <button type="button" className={`best-card ${chatModel === 'auto' ? 'selected' : ''}`} onClick={() => pickModel('auto')}>
+              <span className="best-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22"><path d="M12 2l1.8 6.2L20 10l-6.2 1.8L12 18l-1.8-6.2L4 10l6.2-1.8L12 2z" fill="currentColor" /></svg>
+              </span>
+              <span className="best-text">
+                <b>Best</b>
+                <small>Selects the best available model.</small>
+              </span>
+              {chatModel === 'auto' && (
+                <svg className="check-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" fill="none" /></svg>
+              )}
+            </button>
+            <div className="model-list">
+              {modelsLoading && <p className="muted sheet-status">Models load ho rahe hain…</p>}
+              {!modelsLoading && modelsError && <p className="muted sheet-status">{modelsError}</p>}
+              {!modelsLoading && !modelsError && chatModels.length === 0 && (
+                <p className="muted sheet-status">Koi model nahi mila — FreeLLMAPI key Settings me daalo.</p>
+              )}
+              {chatModels.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  className={`model-row ${m.locked ? 'locked' : ''} ${chatModel === m.id ? 'selected' : ''}`}
+                  disabled={m.locked}
+                  title={m.locked && m.reason ? m.reason : m.id}
+                  onClick={() => pickModel(m.id)}
+                >
+                  <span className="model-ava" aria-hidden="true">{(m.provider || m.name || '?').charAt(0).toUpperCase()}</span>
+                  <span className="model-name">{m.name}</span>
+                  {m.locked ? (
+                    <svg className="lock-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="5" y="10.5" width="14" height="9.5" rx="2" fill="none" stroke="currentColor" strokeWidth="2" /><path d="M8 10.5V7.8a4 4 0 018 0v2.7" fill="none" stroke="currentColor" strokeWidth="2" /></svg>
+                  ) : chatModel === m.id ? (
+                    <svg className="check-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" fill="none" /></svg>
+                  ) : null}
+                </button>
+              ))}
+            </div>
+            {!hasFreellmKey && (
+              <p className="muted sheet-note">FreeLLMAPI key Settings me daalo taaki uske saare models dikhein — Qwen aur Gemini direct key se chalte hain.</p>
+            )}
+          </div>
+        </div>
+      )}
 
       {liveOpen && (
         <LiveVoice api={API} onSend={sendMessage} onClose={() => setLiveOpen(false)} />
