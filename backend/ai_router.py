@@ -9,13 +9,16 @@ Order (hamesha yahi):
 4. Warna BRAIN se jawab — pehle Qwen3.8-27B (Groq free tier), na chale to
    Gemini fallback (models ek ke baad ek try hote hain: 3.8 Flash, phir
    3.5 Flash-Lite, phir 2.5 Flash — jo mile wahi). Step by step, facts
-   invent nahi karta.
+   invent nahi karta. Chat tab se koi model chuna ho to pehle wahi try
+   hota hai, fail ho to yahi order (autofall); jawab ke saath model_used
+   aata hai (asli model id jisne jawab diya).
 5. Brain na ho / fail ho — web search ya imaandaar "nahi pata".
 
 Jawab me kabhi HTML entities (&#x27;) ya citation markers ([1], [12]) nahi aate.
 Har external call try/except me hai — kuch bhi crash nahi karta.
 """
 import json
+import os
 import re
 import urllib.error
 import urllib.request
@@ -44,6 +47,12 @@ GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"
 # Groq pe Qwen3-32B band ho gaya (July 2026) — isliye qwen3.8-27b use ho raha hai.
 QWEN_MODEL = "qwen/qwen3.8-27b"
 QWEN_ROUTER_URL = "https://api.groq.com/openai/v1/chat/completions"
+# FreeLLMAPI hub (Chat tab ke picked model ke liye) — multi_agent.py wala
+# FREELLM_BASE hi hai; key user ke phone se header me aati hai, yahan
+# kabhi save nahi hoti, log me kabhi nahi aati.
+FREELLM_BASE = os.getenv(
+    "FREELLMAPI_BASE_URL", "https://freellmapi-2ac5.onrender.com"
+).rstrip("/")
 QWEN_SYSTEM = (
     "You are RAMA, an intelligent, helpful AI assistant. "
     "Answer accurately in Hindi, English or Hinglish."
@@ -166,6 +175,7 @@ class AIRouter:
         self._client = None
         self._last_qwen_error = None
         self._last_gemini_error = None
+        self._last_freellm_error = None
 
     @staticmethod
     def _safe_err(e):
@@ -193,28 +203,37 @@ class AIRouter:
                 return None
         return self._client
 
-    def _ask_gemini(self, prompt: str):
-        """Gemini se jawab lo (models ek ke baad ek try hote hain);
-        sab fail hon to None (wajah _last_gemini_error me)."""
+    def _ask_gemini_one(self, prompt: str, model: str):
+        """Ek Gemini model se jawab lo; fail ho to None."""
         client = self._get_client()
         if client is None:
             return None
-        last_err = None
+        try:
+            resp = client.models.generate_content(
+                model=model,
+                contents=prompt,
+            )
+            text = (resp.text or "").strip()
+            if text:
+                self._last_gemini_error = None
+                return text
+            self._last_gemini_error = "empty response"
+            return None
+        except Exception as e:
+            self._last_gemini_error = self._safe_err(e)
+            return None
+
+    def _ask_gemini(self, prompt: str, skip=()):
+        """Gemini se jawab lo (models ek ke baad ek try hote hain);
+        sab fail hon to (None, None).
+        Returns (text_or_None, model_used_or_None)."""
         for model in GEMINI_MODELS:
-            try:
-                resp = client.models.generate_content(
-                    model=model,
-                    contents=prompt,
-                )
-                text = (resp.text or "").strip()
-                if text:
-                    self._last_gemini_error = None
-                    return text
-                last_err = "empty response"
-            except Exception as e:
-                last_err = self._safe_err(e)
-        self._last_gemini_error = last_err
-        return None
+            if model in (skip or ()):
+                continue
+            text = self._ask_gemini_one(prompt, model)
+            if text:
+                return text, model
+        return None, None
 
     def describe_image(self, data: bytes, mime: str):
         """Photo ko Gemini se describe karwao (vision — Qwen text-only hai);
@@ -300,19 +319,104 @@ class AIRouter:
             self._last_qwen_error = self._safe_err(e)
             return None
 
-    def _ask_brain(self, prompt: str):
-        """Brain: pehle Qwen3.8-27B (Groq free tier), na chale to Gemini fallback.
-        Returns (answer, brain) — brain: 'qwen' | 'gemini' | None."""
-        answer = self._ask_qwen(prompt)
-        if answer:
-            return answer, "qwen"
-        answer = self._ask_gemini(prompt)
-        if answer:
-            return answer, "gemini"
+    def _ask_freellmapi(self, key: str, model: str, prompt: str):
+        """FreeLLMAPI hub se ek model se jawab lo (Chat tab ka picked model);
+        fail ho to None. Key kabhi log nahi hoti — yahan kuch log hota hi nahi."""
+        if not key or not model:
+            return None
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": QWEN_SYSTEM},
+                {"role": "user", "content": prompt},
+            ],
+            "max_tokens": 300,
+            "temperature": 0.7,
+        }
+        req = urllib.request.Request(
+            FREELLM_BASE + "/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={
+                "Authorization": "Bearer " + key,
+                "Content-Type": "application/json",
+                "User-Agent": "RAMA/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode())
+            text = (data["choices"][0]["message"]["content"] or "").strip()
+            return text or None
+        except Exception:
+            return None
+
+    def _ask_brain(self, prompt: str, model: str = "auto", freellm_key: str = None):
+        """Brain — (answer_or_None, model_used_or_None).
+        model="auto" (Best/autofall): Qwen pehle, phir Gemini (EXISTING behavior).
+        Specific model: pehle wahi try karo; fail ho to auto chain (autofall).
+        Jo model abhi fail hua, use auto chain me dobara try nahi karte.
+        model_used HAMESHA asli model id hai jisne jawab diya."""
+        self._last_freellm_error = None
+        want = (model or "auto").strip()
+        tried_qwen = False
+        tried_gemini = set()
+        if want and want.lower() != "auto":
+            base = want.lower().split("/")[-1]
+            if base == "qwen3.8-27b":
+                tried_qwen = True
+                ans = self._ask_qwen(prompt)
+                if ans:
+                    return ans, QWEN_MODEL
+            elif base in GEMINI_MODELS:
+                tried_gemini.add(base)
+                ans = self._ask_gemini_one(prompt, base)
+                if ans:
+                    return ans, base
+            elif freellm_key:
+                ans = self._ask_freellmapi(freellm_key, want, prompt)
+                if ans:
+                    return ans, want
+            else:
+                # FreeLLMAPI model chuna, par key nahi bheji gayi — auto chain
+                # pe jao, aur wajah debug me rakho.
+                self._last_freellm_error = "no freellm key"
+        # Auto chain: Qwen pehle (agar abhi try nahi hua), phir Gemini.
+        if not tried_qwen:
+            ans = self._ask_qwen(prompt)
+            if ans:
+                return ans, QWEN_MODEL
+        ans, used = self._ask_gemini(prompt, skip=tried_gemini)
+        if ans:
+            return ans, used
         return None, None
 
-    def answer(self, question: str, db, history=None, mode: str = "fast") -> dict:
-        """Sawal ka jawab do -> {answer, sources}. mode: fast | deep."""
+    def _brain_out(self, answer: str, sources, model_used):
+        """Brain ke jawab ko response dict banao: coarse 'brain' label
+        ('qwen' | 'gemini' | None) + exact 'model_used' id + debug notes."""
+        if model_used == QWEN_MODEL:
+            brain = "qwen"
+        elif (model_used or "").startswith("gemini-"):
+            brain = "gemini"
+        else:
+            brain = None
+        out = {"answer": _clean_answer(answer), "sources": sources,
+               "brain": brain, "model_used": model_used}
+        debug = {}
+        if brain == "gemini" and self._last_qwen_error:
+            debug["qwen"] = self._last_qwen_error
+        if self._last_freellm_error:
+            debug["freellm"] = self._last_freellm_error
+        if debug:
+            out["debug"] = debug
+        return out
+
+    def answer(self, question: str, db, history=None, mode: str = "fast",
+               model: str = "auto", freellm_key: str = None) -> dict:
+        """Sawal ka jawab do -> {answer, sources, brain, model_used, debug?}.
+        mode: fast | deep. model: "auto" (Best/autofall — Qwen pehle) ya koi
+        model id (pehle wahi, fail ho to autofall). freellm_key: FreeLLMAPI
+        unified key (header se aati hai, kabhi save nahi hoti)."""
         question = (question or "").strip()
         if not question:
             return {"answer": "Kuch poochho to sahi! 😊", "sources": []}
@@ -368,18 +472,16 @@ class AIRouter:
                     f"- {r.get('title', '')}: {r.get('snippet', '')}" for r in results[:3]
                 )
                 # Web jawab ko brain se process karwao (saaf, seedha jawab)
-                brain_answer, brain = self._ask_brain(
+                brain_answer, model_used = self._ask_brain(
                     f"{system_prompt}\n\n"
                     f"Search results:\n{web_text}\n\n"
                     f"Question: {question}\n\n"
                     "Answer ONLY from the search results above. "
-                    "If the search results do not contain the answer, say you don't know."
+                    "If the search results do not contain the answer, say you don't know.",
+                    model=model, freellm_key=freellm_key,
                 )
                 if brain_answer:
-                    out = {"answer": _clean_answer(brain_answer), "sources": sources, "brain": brain}
-                    if brain == "gemini" and self._last_qwen_error:
-                        out["debug"] = {"qwen": self._last_qwen_error}
-                    return out
+                    return self._brain_out(brain_answer, sources, model_used)
                 # Brain nahi chala to seedha web snippet do
                 first = results[0].get("snippet", "").strip()
                 if first:
@@ -404,13 +506,9 @@ class AIRouter:
             f"Question: {question}\n\n"
             "Answer in the same language as the question (Hindi/Hinglish/English)."
         )
-        brain_answer, brain = self._ask_brain(prompt)
+        brain_answer, model_used = self._ask_brain(prompt, model=model, freellm_key=freellm_key)
         if brain_answer:
-            out = {"answer": _clean_answer(brain_answer), "sources": sources, "brain": brain}
-            # Gemini se jawab aaya matlab Qwen fail hua — uski wajah bhi dikhao
-            if brain == "gemini" and self._last_qwen_error:
-                out["debug"] = {"qwen": self._last_qwen_error}
-            return out
+            return self._brain_out(brain_answer, sources, model_used)
 
         # 5. Last fallback — web search ya imaandaar "nahi pata"
         if not sources:
@@ -422,8 +520,11 @@ class AIRouter:
             first = sources[0].get("snippet", "").strip()
             if first:
                 return {"answer": _clean_answer(first), "sources": sources}
+        debug = {"qwen": self._last_qwen_error, "gemini": self._last_gemini_error}
+        if self._last_freellm_error:
+            debug["freellm"] = self._last_freellm_error
         return {
             "answer": "Mujhe iska sahi jawab nahi pata. Dobara poochho ya kuch aur poochho!",
             "sources": [],
-            "debug": {"qwen": self._last_qwen_error, "gemini": self._last_gemini_error},
+            "debug": debug,
         }
