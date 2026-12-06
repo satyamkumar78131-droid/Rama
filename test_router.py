@@ -17,7 +17,7 @@ os.environ.pop("GROQ_API_KEY", None)
 os.environ.pop("HF_TOKEN", None)
 os.environ.pop("GEMINI_API_KEY", None)
 
-from ai_router import AIRouter, GEMINI_MODELS, QWEN_MODEL, QWEN_ROUTER_URL, _clean_answer  # noqa: E402
+from ai_router import AIRouter, GEMINI_MODELS, NEUTRAL_SYSTEM, QWEN_MODEL, QWEN_ROUTER_URL, QWEN_SYSTEM, _clean_answer  # noqa: E402
 
 r = AIRouter()
 
@@ -134,7 +134,7 @@ db = SessionLocal()
 r5 = AIRouter()
 
 
-def fake_qwen_fail(prompt):
+def fake_qwen_fail(prompt, system=None):
     r5._last_qwen_error = "HTTP Error 400: fake provider error"
     return None
 
@@ -150,14 +150,44 @@ print("8. debug on gemini-fallback OK:", res.get("debug"))
 
 # 9. picked model: FreeLLMAPI pehle, fail ho to autofall (Qwen -> Gemini)
 r6 = AIRouter()
-r6._ask_freellmapi = lambda key, model, prompt: "glm se jawab" if model == "glm-5.3-flash" else None
+r6._ask_freellmapi = lambda key, model, prompt, system=None: "glm se jawab" if model == "glm-5.3-flash" else None
 ans, used = r6._ask_brain("hello", model="glm-5.3-flash", freellm_key="sk-fake")
 assert (ans, used) == ("glm se jawab", "glm-5.3-flash"), (ans, used)
-r6._ask_freellmapi = lambda key, model, prompt: None
-r6._ask_qwen = lambda prompt: None
+r6._ask_freellmapi = lambda key, model, prompt, system=None: None
+r6._ask_qwen = lambda prompt, system=None: None
 r6._ask_gemini = lambda prompt, skip=(): ("autofall joke", "gemini-2.5-flash")
 ans, used = r6._ask_brain("hello", model="glm-5.3-flash", freellm_key="sk-fake")
 assert (ans, used) == ("autofall joke", "gemini-2.5-flash"), (ans, used)
 print("9. picked model + autofall OK:", used)
+
+# 10. picked model: greeting/naam sawal bhi model se — koi fixed RAMA text
+#     nahi, aur system message neutral (QWEN_SYSTEM / "RAMA" nahi)
+r7 = AIRouter()
+seen = {}
+
+
+def fake_freellm_picked(key, model, prompt, system=None):
+    seen["model"] = model
+    seen["system"] = system
+    return "main GLM hoon" if model == "glm-5.3-flash" else None
+
+
+r7._ask_freellmapi = fake_freellm_picked
+db2 = SessionLocal()
+res = r7.answer("who are you", db2, model="glm-5.3-flash", freellm_key="sk-fake")
+assert res.get("answer") == "main GLM hoon", res
+assert res.get("model_used") == "glm-5.3-flash", res
+assert seen.get("system") == NEUTRAL_SYSTEM, seen
+assert "RAMA" not in (seen.get("system") or ""), seen
+res = r7.answer("hello", db2, model="glm-5.3-flash", freellm_key="sk-fake")
+assert res.get("answer") == "main GLM hoon", res
+assert res.get("model_used") == "glm-5.3-flash", res
+# Auto mode me wahi sawal fixed RAMA jawab deta hai (regression check)
+r7._ask_freellmapi = lambda key, model, prompt, system=None: "kabhi nahi aana chahiye"
+res = r7.answer("who are you", db2)
+assert res.get("answer") == "Main Rama hoon. 😊 Tumhara AI dost!", res
+assert res.get("model_used") is None, res
+db2.close()
+print("10. picked model answers identity itself OK (auto mode unchanged)")
 
 print("ALL LOCAL TESTS PASSED")
