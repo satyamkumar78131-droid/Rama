@@ -1,8 +1,11 @@
-
 """RAMA — FastAPI backend with AI Chat + Task Executor."""
 
 from typing import Optional
+import glob
 import os
+import subprocess
+import sys
+import threading
 
 from dotenv import load_dotenv
 from fastapi import (
@@ -30,7 +33,7 @@ from memory import handle_memory_command, save_memory
 from multi_agent import router as multi_agent_router
 from security import CORS_ORIGINS, sanitize_input
 
-# NEW: Task Executor
+# Task Executor
 from task_executor import (
     create_task as create_execution,
     get_task,
@@ -57,9 +60,44 @@ app.include_router(multi_agent_router)
 router = AIRouter()
 
 
+# =========================
+# PLAYWRIGHT BROWSER INSTALL
+# =========================
+
+BROWSER_STATUS = {"state": "not_started", "detail": ""}
+
+
+def _install_browser():
+    """Download Chromium in background so the server starts fast."""
+    BROWSER_STATUS["state"] = "installing"
+
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "playwright", "install", "chromium"],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+
+        BROWSER_STATUS["state"] = (
+            "done" if result.returncode == 0 else "failed"
+        )
+        BROWSER_STATUS["detail"] = (
+            (result.stdout or "") + (result.stderr or "")
+        )[-1500:]
+
+    except Exception as exc:
+        BROWSER_STATUS["state"] = "failed"
+        BROWSER_STATUS["detail"] = str(exc)
+
+
 @app.on_event("startup")
 def startup():
     init_db()
+    threading.Thread(
+        target=_install_browser,
+        daemon=True,
+    ).start()
 
 
 # =========================
@@ -78,7 +116,6 @@ class RememberRequest(BaseModel):
     value: str
 
 
-# NEW: Task Request
 class TaskRequest(BaseModel):
     instruction: str
 
@@ -105,6 +142,32 @@ def root():
 @app.get("/health")
 def health():
     return {"status": "healthy"}
+
+
+@app.get("/browser-check")
+def browser_check():
+    """Debug: shows if Chromium is installed and where."""
+    custom = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+
+    paths = [
+        "/opt/render/.cache/ms-playwright/*",
+        "/opt/render/project/.cache/ms-playwright/*",
+        "/root/.cache/ms-playwright/*",
+    ]
+
+    if custom and custom != "0":
+        paths.append(os.path.join(custom, "*"))
+
+    found = []
+    for p in paths:
+        found.extend(glob.glob(p))
+
+    return {
+        "install_status": BROWSER_STATUS["state"],
+        "install_log": BROWSER_STATUS["detail"],
+        "PLAYWRIGHT_BROWSERS_PATH": custom,
+        "browsers_found": found,
+    }
 
 
 # =========================
@@ -145,281 +208,4 @@ def chat(
     db.add(
         Message(
             conversation_id=conv.id,
-            role="user",
-            content=message,
-        )
-    )
-    db.commit()
-
-    # Memory command
-    mem_reply = handle_memory_command(message, db)
-
-    if mem_reply:
-        db.add(
-            Message(
-                conversation_id=conv.id,
-                role="assistant",
-                content=mem_reply,
-            )
-        )
-        db.commit()
-
-        return {
-            "answer": mem_reply,
-            "sources": [],
-            "conversation_id": conv.id,
-        }
-
-    # Conversation history
-    history = []
-
-    try:
-        past = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conv.id
-            )
-            .order_by(Message.id.desc())
-            .limit(10)
-            .all()
-        )
-
-        history = [
-            {
-                "role": m.role,
-                "content": m.content,
-            }
-            for m in reversed(past)
-        ]
-
-    except Exception:
-        history = []
-
-    # AI Router
-    mode = (req.mode or "fast").lower()
-
-    if mode not in ("fast", "deep"):
-        mode = "fast"
-
-    result = router.answer(
-        message,
-        db,
-        history=history,
-        mode=mode,
-        model=req.model or "auto",
-        freellm_key=(
-            (x_freellm_key or "").strip() or None
-        ),
-    )
-
-    if not isinstance(result, dict):
-        result = {
-            "answer": (
-                "Mujhe iska sahi jawab nahi pata. "
-                "Dobara poochho ya kuch aur poochho!"
-            ),
-            "sources": [],
-        }
-
-    answer = result.get("answer", "")
-    sources = result.get("sources", [])
-    brain = result.get("brain")
-    model_used = result.get("model_used")
-    debug = result.get("debug")
-
-    db.add(
-        Message(
-            conversation_id=conv.id,
-            role="assistant",
-            content=answer,
-        )
-    )
-    db.commit()
-
-    return {
-        "answer": answer,
-        "sources": sources,
-        "conversation_id": conv.id,
-        "mode": mode,
-        "brain": brain,
-        "debug": debug,
-        "model_used": model_used,
-    }
-
-
-# =========================
-# FILE UPLOAD
-# =========================
-
-IMAGE_EXTS = {
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-}
-
-
-@app.post("/upload")
-async def upload(
-    file: UploadFile = File(...),
-    db: Session = Depends(get_db),
-):
-    data = await file.read()
-
-    ext = os.path.splitext(
-        file.filename or ""
-    )[1].lower()
-
-    if ext in IMAGE_EXTS:
-        desc = router.describe_image(
-            data,
-            IMAGE_EXTS[ext],
-        )
-
-        if desc:
-            save_memory(
-                db,
-                f"file:{file.filename}",
-                desc[:20000],
-            )
-
-            return {
-                "filename": file.filename,
-                "chars": len(desc),
-                "description": desc,
-            }
-
-        return {
-            "filename": file.filename,
-            "chars": 0,
-            "description": None,
-        }
-
-    text = extract_text_from_upload(
-        data,
-        file.filename or "",
-    )
-
-    if (
-        not text.startswith("PDF support")
-        and not text.startswith("Sorry, sirf")
-    ):
-        save_memory(
-            db,
-            f"file:{file.filename}",
-            text[:20000],
-        )
-
-    return {
-        "filename": file.filename,
-        "chars": len(text),
-    }
-
-
-# =========================
-# MEMORY
-# =========================
-
-@app.get("/memories")
-def list_memories(
-    db: Session = Depends(get_db),
-):
-    memories = (
-        db.query(Memory)
-        .order_by(Memory.id.desc())
-        .all()
-    )
-
-    return [
-        {
-            "id": m.id,
-            "key": m.key,
-            "value": m.value,
-        }
-        for m in memories
-    ]
-
-
-@app.post("/remember")
-def remember(
-    req: RememberRequest,
-    db: Session = Depends(get_db),
-):
-    key = (req.key or "").strip()
-    value = (req.value or "").strip()
-
-    if not key or not value:
-        raise HTTPException(
-            status_code=400,
-            detail="key aur value dono chahiye.",
-        )
-
-    mem = save_memory(db, key, value)
-
-    return {
-        "id": mem.id,
-        "key": mem.key,
-        "value": mem.value,
-    }
-
-
-# =========================
-# CONVERSATIONS
-# =========================
-
-@app.get("/conversations")
-def list_conversations(
-    db: Session = Depends(get_db),
-):
-    convs = (
-        db.query(Conversation)
-        .order_by(Conversation.id.desc())
-        .all()
-    )
-
-    return [
-        {
-            "id": c.id,
-            "title": c.title,
-        }
-        for c in convs
-    ]
-
-
-# =========================
-# NEW: RAMA TASK EXECUTOR
-# =========================
-
-@app.post("/tasks")
-async def submit_task(req: TaskRequest):
-    instruction = sanitize_input(req.instruction)
-
-    if not instruction or len(instruction) > 1000:
-        raise HTTPException(
-            status_code=400,
-            detail="Valid instruction required (max 1000 characters).",
-        )
-
-    try:
-        task = await create_execution(instruction)
-        return task
-
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail="Task could not be created.",
-        ) from exc
-
-
-@app.get("/tasks/{task_id}")
-def check_task(task_id: str):
-    task = get_task(task_id)
-
-    if not task:
-        raise HTTPException(
-            status_code=404,
-            detail="Task not found.",
-        )
-
-    return task
+            role=
