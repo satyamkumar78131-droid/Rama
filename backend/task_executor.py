@@ -1,92 +1,220 @@
+"""Safe, model-driven task execution for Rama.
+
+The executor deliberately exposes a small allowlist of abilities. It does not
+run arbitrary shell commands. File writes are opt-in through the environment.
+"""
 
 import asyncio
-from uuid import uuid4
+import json
+import os
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import quote_plus
+from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from playwright.async_api import async_playwright
 
 TASKS = {}
+TASK_LOCK = asyncio.Lock()
+MAX_STEPS = 8
+MAX_FILE_BYTES = 200_000
 
 
 def timestamp():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _workspace() -> Path:
+    root = Path(os.getenv("RAMA_WORKSPACE", os.getcwd())).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _safe_path(relative: str) -> Path:
+    candidate = (_workspace() / str(relative).lstrip("/\\")).resolve()
+    if candidate != _workspace() and _workspace() not in candidate.parents:
+        raise ValueError("Path workspace ke bahar hai")
+    return candidate
+
+
 async def web_research(query):
     results = []
-
     async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=True,
-            args=["--no-sandbox"]
-        )
-
+        browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
         try:
             page = await browser.new_page()
-            url = (
-                "https://html.duckduckgo.com/html/?q="
-                + quote_plus(query)
-            )
-
-            await page.goto(
-                url,
-                wait_until="domcontentloaded",
-                timeout=30000
-            )
-
+            url = "https://html.duckduckgo.com/html/?q=" + quote_plus(query)
+            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
             items = page.locator(".result")
-            count = min(await items.count(), 5)
-
-            for i in range(count):
+            for i in range(min(await items.count(), 5)):
                 item = items.nth(i)
                 link = item.locator("a.result__a")
-
-                title = await link.inner_text()
+                title = (await link.inner_text()).strip()
                 href = await link.get_attribute("href")
-
+                snippet = ""
+                snip = item.locator(".result__snippet")
+                if await snip.count():
+                    snippet = (await snip.first.inner_text()).strip()
                 if title and href:
-                    results.append({
-                        "title": title,
-                        "url": href
-                    })
-
+                    results.append({"title": title, "url": href, "snippet": snippet})
         finally:
             await browser.close()
-
     return results
 
 
-async def run_task(task_id, instruction):
-    TASKS[task_id]["status"] = "running"
+async def list_files(path="."):
+    root = _safe_path(path)
+    if not root.is_dir():
+        raise ValueError("Directory nahi mili")
+    files = []
+    for item in sorted(root.rglob("*")):
+        if item.is_file() and ".git" not in item.parts:
+            files.append(str(item.relative_to(_workspace())))
+            if len(files) >= 200:
+                break
+    return files
 
+
+async def read_file(path):
+    target = _safe_path(path)
+    if not target.is_file():
+        raise ValueError("File nahi mili")
+    if target.stat().st_size > MAX_FILE_BYTES:
+        raise ValueError("File bahut badi hai")
+    return target.read_text(encoding="utf-8", errors="replace")
+
+
+async def write_file(path, content):
+    if os.getenv("RAMA_ALLOW_FILE_WRITE", "false").lower() != "true":
+        raise PermissionError("File writing disabled hai; RAMA_ALLOW_FILE_WRITE=true set karo")
+    target = _safe_path(path)
+    text = str(content)
+    if len(text.encode("utf-8")) > MAX_FILE_BYTES:
+        raise ValueError("File bahut badi hai")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    return {"path": str(target.relative_to(_workspace())), "bytes": len(text.encode("utf-8"))}
+
+
+async def http_get(url):
+    if not (url.startswith("https://") or url.startswith("http://")):
+        raise ValueError("Sirf http/https URL allowed hai")
+    req = Request(url, headers={"User-Agent": "RAMA/1.0"})
+    with urlopen(req, timeout=20) as response:
+        body = response.read(MAX_FILE_BYTES + 1)
+        if len(body) > MAX_FILE_BYTES:
+            raise ValueError("Response bahut badi hai")
+        return {"status": response.status, "url": response.geturl(), "body": body.decode("utf-8", errors="replace")}
+
+
+ABILITIES = {
+    "web_research": web_research,
+    "list_files": list_files,
+    "read_file": read_file,
+    "write_file": write_file,
+    "http_get": http_get,
+}
+
+ABILITY_DESCRIPTIONS = {
+    "web_research": "Search the public web and return top results.",
+    "list_files": "List files inside the configured Rama workspace.",
+    "read_file": "Read a UTF-8 text file inside the workspace.",
+    "write_file": "Write a text file inside the workspace (requires explicit server opt-in).",
+    "http_get": "Fetch a small HTTP/HTTPS resource.",
+}
+
+
+def _extract_json(text):
+    text = (text or "").strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("Model ne valid JSON plan nahi diya")
+    return json.loads(text[start:end + 1])
+
+
+def _local_plan(instruction, allowed):
+    base = os.getenv("LOCAL_LLM_BASE_URL", "http://localhost:11434/v1").rstrip("/")
+    model = os.getenv("LOCAL_LLM_MODEL", "qwen2.5:27b")
+    prompt = {
+        "model": model,
+        "temperature": 0.1,
+        "max_tokens": 700,
+        "messages": [
+            {"role": "system", "content": "You are a task planner. Return JSON only: {\"steps\":[{\"ability\":\"name\",\"args\":{}}]}. Use only the listed abilities. Keep it short and never invent abilities."},
+            {"role": "user", "content": f"Abilities: {json.dumps(allowed)}\nTask: {instruction}"},
+        ],
+    }
+    headers = {"Content-Type": "application/json"}
+    key = os.getenv("LOCAL_LLM_API_KEY", "").strip()
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    req = Request(base + "/chat/completions", data=json.dumps(prompt).encode(), headers=headers, method="POST")
+    with urlopen(req, timeout=90) as response:
+        data = json.loads(response.read().decode())
+    return _extract_json(data["choices"][0]["message"]["content"])
+
+
+def _fallback_plan(instruction, allowed):
+    low = instruction.lower()
+    if "search" in low or "research" in low or "खोज" in low:
+        ability = "web_research"
+    elif "list" in low and "file" in low:
+        ability = "list_files"
+    else:
+        return {"steps": []}
+    return {"steps": [{"ability": ability, "args": {"query": instruction} if ability == "web_research" else {"path": "."}}]}
+
+
+async def plan_task(instruction, allowed_abilities=None):
+    allowed = [a for a in (allowed_abilities or list(ABILITIES)) if a in ABILITIES]
+    if not allowed:
+        raise ValueError("Koi valid ability select nahi hui")
     try:
-        results = await web_research(instruction)
+        plan = await asyncio.to_thread(_local_plan, instruction, {a: ABILITY_DESCRIPTIONS[a] for a in allowed})
+    except Exception:
+        plan = _fallback_plan(instruction, allowed)
+    steps = plan.get("steps", []) if isinstance(plan, dict) else []
+    clean = []
+    for step in steps[:MAX_STEPS]:
+        if not isinstance(step, dict) or step.get("ability") not in allowed:
+            continue
+        clean.append({"ability": step["ability"], "args": step.get("args") if isinstance(step.get("args"), dict) else {}})
+    return {"steps": clean}
 
+
+async def run_task(task_id, instruction, allowed_abilities=None):
+    TASKS[task_id]["status"] = "running"
+    TASKS[task_id]["started_at"] = timestamp()
+    try:
+        plan = await plan_task(instruction, allowed_abilities)
+        TASKS[task_id]["plan"] = plan
+        if not plan["steps"]:
+            raise ValueError("Task ke liye koi executable step nahi bana")
+        results = []
+        for step in plan["steps"]:
+            ability = step["ability"]
+            result = await ABILITIES[ability](**step["args"])
+            results.append({"ability": ability, "result": result})
         TASKS[task_id]["result"] = results
         TASKS[task_id]["status"] = "completed"
-
     except Exception as error:
         TASKS[task_id]["status"] = "failed"
         TASKS[task_id]["error"] = str(error)[:500]
-
     TASKS[task_id]["completed_at"] = timestamp()
 
 
-async def create_task(instruction):
+async def create_task(instruction, allowed_abilities=None):
     task_id = str(uuid4())
-
     TASKS[task_id] = {
-        "id": task_id,
-        "instruction": instruction,
-        "status": "queued",
-        "created_at": timestamp(),
-        "result": None,
-        "error": None
+        "id": task_id, "instruction": instruction, "status": "queued",
+        "created_at": timestamp(), "started_at": None, "completed_at": None,
+        "plan": None, "result": None, "error": None,
+        "allowed_abilities": [a for a in (allowed_abilities or list(ABILITIES)) if a in ABILITIES],
     }
-
-    asyncio.create_task(run_task(task_id, instruction))
-
+    asyncio.create_task(run_task(task_id, instruction, allowed_abilities))
     return TASKS[task_id]
 
 

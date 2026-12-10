@@ -271,9 +271,41 @@ class AIRouter:
         return None
 
     def _ask_qwen(self, prompt: str, system: str = None):
-        """Qwen3.8-27B se jawab lo (Groq free tier); fail ho ya token na ho to None
+        """Qwen se jawab lo. Local OpenAI-compatible server is preferred when
+        LOCAL_LLM_BASE_URL is set; otherwise the existing Groq route is used.
+        Fail ho ya token na ho to None
         (wajah _last_qwen_error me). system=None -> RAMA identity (auto mode);
         system diya ho to wahi system message jata hai (picked-model mode)."""
+        local_base = os.getenv("LOCAL_LLM_BASE_URL", "").strip().rstrip("/")
+        if local_base:
+            body = {
+                "model": os.getenv("LOCAL_LLM_MODEL", "qwen2.5:27b"),
+                "messages": [
+                    {"role": "system", "content": system or QWEN_SYSTEM},
+                    {"role": "user", "content": prompt},
+                ],
+                "max_tokens": 500,
+                "temperature": 0.7,
+            }
+            headers = {"Content-Type": "application/json", "User-Agent": "RAMA/1.0"}
+            local_key = os.getenv("LOCAL_LLM_API_KEY", "").strip()
+            if local_key:
+                headers["Authorization"] = f"Bearer {local_key}"
+            req = urllib.request.Request(
+                local_base + "/chat/completions",
+                data=json.dumps(body).encode(), headers=headers, method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    data = json.loads(resp.read().decode())
+                text = (data["choices"][0]["message"]["content"] or "").strip()
+                if text:
+                    self._last_qwen_error = None
+                    return text
+                self._last_qwen_error = "local model returned empty response"
+            except Exception as e:
+                self._last_qwen_error = self._safe_err(e)
+            return None
         token = get_groq_token()
         if not token:
             self._last_qwen_error = "no token"

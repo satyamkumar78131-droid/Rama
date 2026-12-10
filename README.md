@@ -9,6 +9,8 @@ Rama — apna AI chat app. FastAPI backend + React/Vite frontend. Zero se banaya
 - **Web search** — DuckDuckGo + Wikipedia (koi API key nahi chahiye)
 - **File upload** — .txt / .md / .csv padh ke memory me save karta hai (PDF support nahi hai)
 - **Conversations + Memories** — SQLite me save hote hain, restart ke baad bhi rehte hain
+- **Task Executor** — Qwen se structured plan banwa kar allowlisted abilities execute karta hai
+- **Local Qwen support** — Ollama, llama.cpp server ya vLLM ke OpenAI-compatible endpoint se
 
 ## Structure
 
@@ -23,7 +25,8 @@ Rama/
 │   ├── memory.py
 │   ├── web_search.py
 │   ├── file_reader.py
-│   └── security.py
+│   ├── security.py
+│   └── task_executor.py
 ├── frontend/       # React + Vite
 │   ├── package.json
 │   ├── index.html
@@ -60,7 +63,7 @@ Rama/
 cd backend
 pip install -r requirements.txt
 cp .env.example .env
-# .env me apni GEMINI_API_KEY daalo
+# .env me keys daalo; local Qwen use karna ho to LOCAL_LLM_BASE_URL set karo
 uvicorn main:app --reload --app-dir backend
 ```
 
@@ -80,3 +83,29 @@ Frontend chalega: http://localhost:5173
 
 - Gemini key bina backend chalega, lekin AI jawab ke liye key chahiye (web search bina key ke bhi kaam karta hai).
 - Prod me CORS origins ko restrict karo (backend/security.py me `CORS_ORIGINS`).
+
+## Local Qwen ko task executor banana
+
+Qwen ko Ollama me serve karne ke liye model download karke server chalao, phir
+`backend/.env` me ye values set karo:
+
+```env
+LOCAL_LLM_BASE_URL=http://localhost:11434/v1
+LOCAL_LLM_MODEL=qwen2.5:27b
+RAMA_WORKSPACE=.
+RAMA_ALLOW_FILE_WRITE=false
+```
+
+`LOCAL_LLM_BASE_URL` ko llama.cpp/vLLM ke OpenAI-compatible URL se bhi replace
+kar sakte ho. Local model `/chat` ke answers aur `/tasks` ke plans dono ke liye
+use hoga. Available abilities `GET /abilities` se dekho. Task submit karo:
+
+```bash
+curl -X POST http://localhost:8000/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{"instruction":"Research the latest Python release","abilities":["web_research"]}'
+```
+
+Response me task id milegi; result ke liye `GET /tasks/<task_id>` poll karo.
+Executor arbitrary shell commands nahi chalata. File writing default se disabled
+hai; sirf trusted local setup me `RAMA_ALLOW_FILE_WRITE=true` karke enable karo.
