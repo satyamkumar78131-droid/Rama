@@ -276,6 +276,17 @@ async def plan_task(instruction, allowed_abilities=None):
         if not isinstance(step, dict) or step.get("ability") not in allowed:
             continue
         clean.append({"ability": step["ability"], "args": step.get("args") if isinstance(step.get("args"), dict) else {}})
+    # Model kabhi valid JSON ke saath empty steps return kar deta hai. Clear
+    # search/file tasks ko deterministic fallback se executable banao.
+    if not clean:
+        fallback = _fallback_plan(instruction, allowed)
+        fallback_steps = fallback.get("steps", []) if isinstance(fallback, dict) else []
+        for step in fallback_steps[:MAX_STEPS]:
+            if isinstance(step, dict) and step.get("ability") in allowed:
+                clean.append({
+                    "ability": step["ability"],
+                    "args": step.get("args") if isinstance(step.get("args"), dict) else {},
+                })
     return {"steps": clean}
 
 
