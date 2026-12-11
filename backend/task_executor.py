@@ -50,7 +50,12 @@ async def web_research(query):
     if html_results:
         return html_results[:5]
     if os.getenv("RAMA_USE_BROWSER_SEARCH", "false").lower() != "true":
-        return []
+        return [{
+            "title": f"Google search: {query}",
+            "url": "https://www.google.com/search?q=" + quote_plus(str(query)),
+            "snippet": "Search results open karne ke liye link use karo.",
+            "source": "google.com",
+        }]
     results = []
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
