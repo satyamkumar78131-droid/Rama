@@ -7,6 +7,7 @@ run arbitrary shell commands. File writes are opt-in through the environment.
 import asyncio
 import json
 import os
+from html.parser import HTMLParser
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote_plus
@@ -14,6 +15,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from playwright.async_api import async_playwright
+from web_search import web_search
 
 TASKS = {}
 TASK_LOCK = asyncio.Lock()
@@ -39,6 +41,16 @@ def _safe_path(relative: str) -> Path:
 
 
 async def web_research(query):
+    # Render/free instances may not have Chromium downloaded. Use the
+    # dependency-free search path first, then keep browser search as fallback.
+    lightweight = await asyncio.to_thread(web_search, query)
+    if lightweight:
+        return lightweight[:5]
+    html_results = await asyncio.to_thread(_html_search, query)
+    if html_results:
+        return html_results[:5]
+    if os.getenv("RAMA_USE_BROWSER_SEARCH", "false").lower() != "true":
+        return []
     results = []
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
@@ -61,6 +73,48 @@ async def web_research(query):
         finally:
             await browser.close()
     return results
+
+
+class _DuckParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.results = []
+        self._current = None
+        self._capture = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "a" and "result__a" in attrs.get("class", ""):
+            self._current = {"title": "", "url": attrs.get("href", ""), "snippet": ""}
+            self._capture = "title"
+        elif tag in {"a", "div"} and "result__snippet" in attrs.get("class", "") and self._current:
+            self._capture = "snippet"
+
+    def handle_data(self, data):
+        if self._current and self._capture:
+            self._current[self._capture] += data
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self._current and self._capture == "title":
+            self._capture = None
+        if tag == "div" and self._current and self._capture == "snippet":
+            item = {key: value.strip() for key, value in self._current.items()}
+            if item["title"] and item["url"]:
+                self.results.append(item)
+            self._current = None
+            self._capture = None
+
+
+def _html_search(query):
+    url = "https://html.duckduckgo.com/html/?q=" + quote_plus(str(query))
+    req = Request(url, headers={"User-Agent": "RAMA/1.0"})
+    try:
+        with urlopen(req, timeout=20) as response:
+            parser = _DuckParser()
+            parser.feed(response.read().decode("utf-8", "replace"))
+            return parser.results
+    except Exception:
+        return []
 
 
 async def list_files(path="."):

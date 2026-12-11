@@ -81,7 +81,8 @@ class RememberRequest(BaseModel):
 
 # NEW: Task Request
 class TaskRequest(BaseModel):
-    instruction: str
+    instruction: Optional[str] = None
+    task: Optional[str] = None
     abilities: Optional[list[str]] = None
 
 
@@ -406,7 +407,7 @@ def list_abilities():
 
 @app.post("/tasks")
 async def submit_task(req: TaskRequest):
-    instruction = sanitize_input(req.instruction)
+    instruction = sanitize_input(req.instruction or req.task or "")
 
     if not instruction or len(instruction) > 1000:
         raise HTTPException(
