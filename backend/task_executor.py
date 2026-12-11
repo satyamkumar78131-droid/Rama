@@ -108,12 +108,30 @@ async def http_get(url):
         return {"status": response.status, "url": response.geturl(), "body": body.decode("utf-8", errors="replace")}
 
 
+async def github_search(query):
+    """Search public GitHub repositories and return compact results."""
+    url = "https://api.github.com/search/repositories?q=" + quote_plus(str(query)) + "&per_page=5"
+    req = Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "RAMA/1.0"})
+    with urlopen(req, timeout=20) as response:
+        data = json.loads(response.read().decode())
+    return [
+        {
+            "name": item.get("full_name"),
+            "description": item.get("description"),
+            "url": item.get("html_url"),
+            "stars": item.get("stargazers_count", 0),
+        }
+        for item in data.get("items", [])[:5]
+    ]
+
+
 ABILITIES = {
     "web_research": web_research,
     "list_files": list_files,
     "read_file": read_file,
     "write_file": write_file,
     "http_get": http_get,
+    "github_search": github_search,
 }
 
 ABILITY_DESCRIPTIONS = {
@@ -122,6 +140,7 @@ ABILITY_DESCRIPTIONS = {
     "read_file": "Read a UTF-8 text file inside the workspace.",
     "write_file": "Write a text file inside the workspace (requires explicit server opt-in).",
     "http_get": "Fetch a small HTTP/HTTPS resource.",
+    "github_search": "Search public GitHub repositories by keyword.",
 }
 
 
@@ -159,13 +178,19 @@ def _local_plan(instruction, allowed):
 
 def _fallback_plan(instruction, allowed):
     low = instruction.lower()
-    if "search" in low or "research" in low or "खोज" in low:
+    if ("github" in low or "git hub" in low) and "github_search" in allowed:
+        ability = "github_search"
+    elif "search" in low or "research" in low or "खोज" in low:
         ability = "web_research"
     elif "list" in low and "file" in low:
         ability = "list_files"
     else:
         return {"steps": []}
-    return {"steps": [{"ability": ability, "args": {"query": instruction} if ability == "web_research" else {"path": "."}}]}
+    if ability in {"web_research", "github_search"}:
+        args = {"query": instruction}
+    else:
+        args = {"path": "."}
+    return {"steps": [{"ability": ability, "args": args}]}
 
 
 async def plan_task(instruction, allowed_abilities=None):

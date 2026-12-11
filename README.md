@@ -11,6 +11,7 @@ Rama — apna AI chat app. FastAPI backend + React/Vite frontend. Zero se banaya
 - **Conversations + Memories** — SQLite me save hote hain, restart ke baad bhi rehte hain
 - **Task Executor** — Qwen se structured plan banwa kar allowlisted abilities execute karta hai
 - **Local Qwen support** — Ollama, llama.cpp server ya vLLM ke OpenAI-compatible endpoint se
+- **GitHub search** — public repositories ko task ke through search karta hai
 
 ## Structure
 
@@ -109,3 +110,12 @@ curl -X POST http://localhost:8000/tasks \
 Response me task id milegi; result ke liye `GET /tasks/<task_id>` poll karo.
 Executor arbitrary shell commands nahi chalata. File writing default se disabled
 hai; sirf trusted local setup me `RAMA_ALLOW_FILE_WRITE=true` karke enable karo.
+
+App ke Chat tab se direct task bhejne ke liye `/task` command use karo:
+
+```text
+/task GitHub par FastAPI ke best repositories search karo
+```
+
+Rama Tasks tab khol kar instruction prefill karega. Wahan ability select karke
+Run task dabao aur live progress/result dekho.

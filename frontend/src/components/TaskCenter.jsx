@@ -7,8 +7,8 @@ function pretty(value) {
   return JSON.stringify(value, null, 2)
 }
 
-export default function TaskCenter({ api }) {
-  const [instruction, setInstruction] = useState('')
+export default function TaskCenter({ api, prefill = '' }) {
+  const [instruction, setInstruction] = useState(prefill)
   const [abilities, setAbilities] = useState([])
   const [selected, setSelected] = useState('list_files')
   const [task, setTask] = useState(null)
@@ -29,6 +29,10 @@ export default function TaskCenter({ api }) {
       .catch(() => { if (alive) setError('Abilities load nahi ho paayi.') })
     return () => { alive = false }
   }, [api])
+
+  useEffect(() => {
+    if (prefill) setInstruction(prefill)
+  }, [prefill])
 
   useEffect(() => {
     if (!task || TERMINAL.has(task.status)) return undefined

@@ -40,6 +40,7 @@ function storeValue(key, value) {
 
 export default function App() {
   const [messages, setMessages] = useState([])
+  const [taskPrefill, setTaskPrefill] = useState('')
   const [conversationId, setConversationId] = useState(null)
   const [conversations, setConversations] = useState([])
   const [memories, setMemories] = useState([])
@@ -251,6 +252,13 @@ export default function App() {
      Jawab ka text return karta hai (string) taaki Live use bol sake;
      fail hone par null — Live phir "dobara sun raha hoon" bolta hai. */
   async function sendMessage(text, modeOverride) {
+    const taskCommand = String(text || '').match(/^\s*\/task\s+([\s\S]+)/i)
+    if (taskCommand) {
+      stopSpeaking()
+      setTaskPrefill(taskCommand[1].trim())
+      setTab('tasks')
+      return taskCommand[1].trim()
+    }
     // Naya message bhejte hi bolna band karo
     stopSpeaking()
     const userMsg = { role: 'user', content: text }
@@ -427,7 +435,7 @@ export default function App() {
         )}
 
         {tab === 'tasks' && (
-          <TaskCenter api={API} />
+          <TaskCenter api={API} prefill={taskPrefill} />
         )}
 
         {tab === 'multi' && (
