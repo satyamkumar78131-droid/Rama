@@ -32,6 +32,7 @@ except Exception:  # google-genai install na ho to bhi app chalegi
 
 from memory import content_words, get_memory, search_memories
 from security import get_api_key, get_groq_token, get_hf_token
+from google_grounding import gemini_grounded_search
 from web_search import web_search
 
 # Gemini models, try karne ka order. gemini-2.0-flash band ho gaya hai
@@ -518,6 +519,17 @@ class AIRouter:
         # 3. Current/factual sawal — web search
         sources = []
         if _needs_fresh_info(question):
+            if not picked:
+                try:
+                    grounded = gemini_grounded_search(question)
+                except Exception:
+                    grounded = None
+                if grounded and grounded.get("answer"):
+                    return self._brain_out(
+                        grounded["answer"],
+                        grounded.get("sources", []),
+                        grounded.get("model"),
+                    )
             try:
                 results = web_search(question)
             except Exception:

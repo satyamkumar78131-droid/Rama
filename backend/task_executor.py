@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from playwright.async_api import async_playwright
+from google_grounding import gemini_grounded_search
 from web_search import web_search
 
 TASKS = {}
@@ -41,9 +42,15 @@ def _safe_path(relative: str) -> Path:
 
 
 async def web_research(query):
-    google_results = await asyncio.to_thread(_google_search, query)
-    if google_results:
-        return google_results[:5]
+    grounded = await asyncio.to_thread(gemini_grounded_search, query)
+    if grounded:
+        return {
+            "answer": grounded.get("answer", ""),
+            "sources": grounded.get("sources", []),
+            "search_queries": grounded.get("search_queries", []),
+            "model": grounded.get("model"),
+            "provider": "gemini_google_search",
+        }
     # Render/free instances may not have Chromium downloaded. Use the
     # dependency-free search path first, then keep browser search as fallback.
     lightweight = await asyncio.to_thread(web_search, query)
@@ -81,36 +88,6 @@ async def web_research(query):
         finally:
             await browser.close()
     return results
-
-
-def _google_search(query):
-    """Use Google's official Custom Search JSON API when configured."""
-    api_key = os.getenv("GOOGLE_SEARCH_API_KEY", "").strip()
-    engine_id = os.getenv("GOOGLE_SEARCH_ENGINE_ID", "").strip()
-    if not api_key or not engine_id:
-        return []
-    url = "https://www.googleapis.com/customsearch/v1?" + "&".join([
-        "key=" + quote_plus(api_key),
-        "cx=" + quote_plus(engine_id),
-        "q=" + quote_plus(str(query)),
-        "num=5",
-    ])
-    req = Request(url, headers={"User-Agent": "RAMA/1.0"})
-    try:
-        with urlopen(req, timeout=20) as response:
-            data = json.loads(response.read().decode("utf-8", "replace"))
-        return [
-            {
-                "title": item.get("title", ""),
-                "url": item.get("link", ""),
-                "snippet": item.get("snippet", ""),
-                "source": "google.com",
-            }
-            for item in data.get("items", [])
-            if item.get("title") and item.get("link")
-        ]
-    except Exception:
-        return []
 
 
 class _DuckParser(HTMLParser):
@@ -227,7 +204,7 @@ ABILITIES = {
 }
 
 ABILITY_DESCRIPTIONS = {
-    "web_research": "Search the public web and return top results.",
+    "web_research": "Search the public web with Gemini Google Search grounding and return a synthesized answer with sources.",
     "list_files": "List files inside the configured Rama workspace.",
     "read_file": "Read a UTF-8 text file inside the workspace.",
     "write_file": "Write a text file inside the workspace (requires explicit server opt-in).",

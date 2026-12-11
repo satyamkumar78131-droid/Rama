@@ -6,7 +6,7 @@ Rama — apna AI chat app. FastAPI backend + React/Vite frontend. Zero se banaya
 
 - **AI chat** — Gemini (gemini-2.0-flash) se jawab, step-by-step reasoning
 - **Memory pehle** — saved yaadein (jaise "mera naam Satyam hai") web search se pehle aati hain; naam wale sawal kabhi web search nahi karte
-- **Web search** — DuckDuckGo + Wikipedia (koi API key nahi chahiye)
+- **Web search** — Gemini Google Search grounding with citations; DuckDuckGo + Wikipedia fallback
 - **File upload** — .txt / .md / .csv padh ke memory me save karta hai (PDF support nahi hai)
 - **Conversations + Memories** — SQLite me save hote hain, restart ke baad bhi rehte hain
 - **Task Executor** — Qwen se structured plan banwa kar allowlisted abilities execute karta hai
@@ -120,9 +120,15 @@ App ke Chat tab se direct task bhejne ke liye `/task` command use karo:
 Rama Tasks tab khol kar instruction prefill karega. Wahan ability select karke
 Run task dabao aur live progress/result dekho.
 
-## Real Google search results
+## Google Search grounding
 
-Official Google results ke liye Google Programmable Search JSON API enable karke
-`GOOGLE_SEARCH_API_KEY` aur `GOOGLE_SEARCH_ENGINE_ID` Render Environment mein
-set karo. Keys na hone par Rama DuckDuckGo/Wikipedia fallback use karega, aur
-providers result na dein to Google search link return karega.
+Rama ka preferred Google search path Gemini API ke built-in Google Search
+grounding tool ka use karta hai. Render Environment me sirf `GEMINI_API_KEY`
+set karo. Search task ka result synthesized answer, source URLs, aur available
+search metadata ke saath aata hai.
+
+Google Custom Search JSON API ke `GOOGLE_SEARCH_API_KEY` aur
+`GOOGLE_SEARCH_ENGINE_ID` settings ab deprecated hain. Naye projects ke liye
+unhe configure karne ki zaroorat nahi hai. Gemini grounding available na ho to
+Rama DuckDuckGo/Wikipedia fallback use karega, aur providers result na dein to
+Google search link return karega.
