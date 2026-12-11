@@ -41,6 +41,9 @@ def _safe_path(relative: str) -> Path:
 
 
 async def web_research(query):
+    google_results = await asyncio.to_thread(_google_search, query)
+    if google_results:
+        return google_results[:5]
     # Render/free instances may not have Chromium downloaded. Use the
     # dependency-free search path first, then keep browser search as fallback.
     lightweight = await asyncio.to_thread(web_search, query)
@@ -78,6 +81,36 @@ async def web_research(query):
         finally:
             await browser.close()
     return results
+
+
+def _google_search(query):
+    """Use Google's official Custom Search JSON API when configured."""
+    api_key = os.getenv("GOOGLE_SEARCH_API_KEY", "").strip()
+    engine_id = os.getenv("GOOGLE_SEARCH_ENGINE_ID", "").strip()
+    if not api_key or not engine_id:
+        return []
+    url = "https://www.googleapis.com/customsearch/v1?" + "&".join([
+        "key=" + quote_plus(api_key),
+        "cx=" + quote_plus(engine_id),
+        "q=" + quote_plus(str(query)),
+        "num=5",
+    ])
+    req = Request(url, headers={"User-Agent": "RAMA/1.0"})
+    try:
+        with urlopen(req, timeout=20) as response:
+            data = json.loads(response.read().decode("utf-8", "replace"))
+        return [
+            {
+                "title": item.get("title", ""),
+                "url": item.get("link", ""),
+                "snippet": item.get("snippet", ""),
+                "source": "google.com",
+            }
+            for item in data.get("items", [])
+            if item.get("title") and item.get("link")
+        ]
+    except Exception:
+        return []
 
 
 class _DuckParser(HTMLParser):

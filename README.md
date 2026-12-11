@@ -119,3 +119,10 @@ App ke Chat tab se direct task bhejne ke liye `/task` command use karo:
 
 Rama Tasks tab khol kar instruction prefill karega. Wahan ability select karke
 Run task dabao aur live progress/result dekho.
+
+## Real Google search results
+
+Official Google results ke liye Google Programmable Search JSON API enable karke
+`GOOGLE_SEARCH_API_KEY` aur `GOOGLE_SEARCH_ENGINE_ID` Render Environment mein
+set karo. Keys na hone par Rama DuckDuckGo/Wikipedia fallback use karega, aur
+providers result na dein to Google search link return karega.
