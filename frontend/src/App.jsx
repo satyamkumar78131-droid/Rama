@@ -5,6 +5,7 @@ import MultiAgent from './components/MultiAgent.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import VideoEditor from './components/VideoEditor.jsx'
 import LiveVoice from './components/LiveVoice.jsx'
+import TaskCenter from './components/TaskCenter.jsx'
 import { speakText, stopSpeaking } from './voice.js'
 
 // Vercel pe VITE_API_BASE_URL set karo (Render backend URL), local me localhost:8000
@@ -20,6 +21,7 @@ const IDEAS = [
 
 const TABS = [
   { id: 'chat', icon: '💬', label: 'Chat' },
+  { id: 'tasks', icon: '⚙', label: 'Tasks' },
   { id: 'multi', icon: '🤖', label: 'Multi' },
   { id: 'video', icon: '🎬', label: 'Video' },
   { id: 'chats', icon: '📰', label: 'Chats' },
@@ -422,6 +424,10 @@ export default function App() {
             </button>
             <ChatInput onSend={sendMessage} sending={typing} onFile={handleFile} />
           </>
+        )}
+
+        {tab === 'tasks' && (
+          <TaskCenter api={API} />
         )}
 
         {tab === 'multi' && (
