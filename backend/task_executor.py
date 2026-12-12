@@ -215,7 +215,7 @@ def research_with_activity(query, brain, max_sources=12, emit=None):
         "question (Hindi/Hinglish/English): main findings first, then "
         "details. Mention source names for key facts. If sources "
         "disagree, point it out. Do not invent facts not in the sources.",
-        max_tokens=1800)
+        max_tokens=900)
     if not text:
         # Brain fail — sources ka saaf summary hi analysis hai
         lines = [f"• {s.get('title', '')} ({s.get('source', '')})\n"
