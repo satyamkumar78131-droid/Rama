@@ -33,7 +33,7 @@ except Exception:  # google-genai install na ho to bhi app chalegi
 from memory import content_words, get_memory, search_memories
 from security import get_api_key, get_groq_token, get_hf_token
 from google_grounding import gemini_grounded_search
-from web_search import web_search
+from web_search import clean_search_query, search_intent, web_search
 
 # Gemini models, try karne ka order. gemini-2.0-flash band ho gaya hai
 # ("no longer available") — isliye naye models pehle; jo mile wahi use hoga.
@@ -83,14 +83,24 @@ DEEP_PROMPT = (
     "If you do not know, say so honestly."
 )
 
-# Aise sawal jinhe current/factual info chahiye (web search karo)
-FRESH_WORDS = {
-    "aaj", "kal", "abhi", "latest", "news", "khabar", "mausam", "weather",
-    "price", "rate", "kimat", "bhav", "score", "result", "parinam",
-    "kaun", "who", "kab", "when", "kahan", "where", "kitne", "how many",
-    "capital", "rajdhani", "population", "aabadi", "president", "pm",
-    "today", "current", "live", "abhi ka", "is samay",
-}
+# Coding sawalon ke liye strong prompt — root cause + sahi code + samjhaya hua
+CODING_PROMPT = (
+    "You are RAMA, an expert senior software developer and debugger. "
+    "For coding questions: find the root cause first, then give correct, "
+    "complete, working code in a fenced code block, then a short explanation "
+    "of what was wrong and how the fix works. Mention edge cases. "
+    "Never invent APIs, functions or library features that do not exist. "
+    "Answer in the same language as the question (Hindi/Hinglish/English), "
+    "code comments in simple English."
+)
+
+# Copy-format: saaf, ready-to-copy jawab — koi extra baat nahi
+COPY_INSTRUCTION = (
+    "\n\nIMPORTANT FORMAT: The user wants copy-ready text. Output ONLY the "
+    "final text they asked for — no greeting, no 'here is', no explanation "
+    "before or after, no markdown headings. If it is code, output only the "
+    "code block."
+)
 
 
 def _clean_answer(text: str) -> str:
@@ -168,14 +178,77 @@ def _is_greeting(question: str) -> bool:
 
 
 def _needs_fresh_info(question: str) -> bool:
-    """Sawal ko current/factual info chahiye?"""
-    low = question.lower()
-    words = set(re.findall(r"[a-zA-Z\u0900-\u097F]+", low))
-    if words & FRESH_WORDS:
-        return True
-    if re.search(r"\b(kya hai|what is|who is|kaun hai|capital|rajdhani)\b", low):
-        return True
-    return False
+    """Sawal ko web search chahiye? (web_search.search_intent se)"""
+    return bool(search_intent(question)["needs_search"])
+
+
+def _sources_summary(results) -> str:
+    """Brain na chale to sources ka saaf, padhne layak summary —
+    sirf pehla snippet chipkane se behtar."""
+    lines = []
+    for r in (results or [])[:4]:
+        title = (r.get("title") or "").strip()
+        snippet = _clean_answer(r.get("snippet") or "")
+        source = (r.get("source") or "").strip()
+        if not (title or snippet):
+            continue
+        head = f"• {title}" if title else "•"
+        if source:
+            head += f" ({source})"
+        lines.append(head + (f"\n  {snippet[:300]}" if snippet else ""))
+    if not lines:
+        return "Mujhe iska sahi jawab nahi pata. Dobara poochho ya kuch aur poochho!"
+    return "Web sources se ye mila:\n\n" + "\n\n".join(lines)
+
+
+class _ThinkFilter:
+    """Streaming me <think>...</think> block ko rokta hai — user ko sirf
+    asli jawab dikhta hai, model ki andar ki soch nahi."""
+
+    def __init__(self):
+        self._buf = ""
+        self._in_think = False
+        self._decided = False  # shuru me think aayega ya nahi, pakka ho gaya?
+
+    def feed(self, chunk: str) -> str:
+        if self._decided and not self._in_think:
+            return chunk
+        self._buf += chunk
+        out = ""
+        while True:
+            if not self._decided:
+                stripped = self._buf.lstrip()
+                if not stripped:
+                    return out
+                if stripped.startswith("<think>"):
+                    self._in_think = True
+                    self._decided = True
+                    self._buf = stripped[len("<think>"):]
+                    continue
+                if "<think>".startswith(stripped) and len(stripped) < len("<think>"):
+                    return out  # aur data ka wait karo
+                self._decided = True
+                out += self._buf
+                self._buf = ""
+                return out
+            if self._in_think:
+                idx = self._buf.find("</think>")
+                if idx < 0:
+                    # tag aadha kata ho sakta hai — aakhri hissa rakho
+                    self._buf = self._buf[-10:]
+                    return out
+                self._buf = self._buf[idx + len("</think>"):]
+                self._in_think = False
+                out += self._buf.lstrip("\n")
+                self._buf = ""
+                return out
+            return out
+
+    def flush(self) -> str:
+        if self._in_think:
+            return ""
+        out, self._buf = self._buf, ""
+        return out
 
 
 class AIRouter:
@@ -211,16 +284,31 @@ class AIRouter:
                 return None
         return self._client
 
-    def _ask_gemini_one(self, prompt: str, model: str):
+    def _ask_gemini_one(self, prompt: str, model: str, max_tokens: int = 800):
         """Ek Gemini model se jawab lo; fail ho to None."""
         client = self._get_client()
         if client is None:
             return None
         try:
-            resp = client.models.generate_content(
-                model=model,
-                contents=prompt,
-            )
+            kwargs = {}
+            if types is not None:
+                try:
+                    kwargs["config"] = types.GenerateContentConfig(
+                        max_output_tokens=max_tokens)
+                except Exception:
+                    kwargs = {}
+            try:
+                resp = client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    **kwargs,
+                )
+            except TypeError:
+                # Purana SDK / mock config nahi leta — bina config ke chalao
+                resp = client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                )
             text = (resp.text or "").strip()
             if text:
                 self._last_gemini_error = None
@@ -231,14 +319,17 @@ class AIRouter:
             self._last_gemini_error = self._safe_err(e)
             return None
 
-    def _ask_gemini(self, prompt: str, skip=()):
+    def _ask_gemini(self, prompt: str, skip=(), max_tokens: int = 800):
         """Gemini se jawab lo (models ek ke baad ek try hote hain);
         sab fail hon to (None, None).
         Returns (text_or_None, model_used_or_None)."""
         for model in GEMINI_MODELS:
             if model in (skip or ()):
                 continue
-            text = self._ask_gemini_one(prompt, model)
+            try:
+                text = self._ask_gemini_one(prompt, model, max_tokens=max_tokens)
+            except TypeError:
+                text = self._ask_gemini_one(prompt, model)
             if text:
                 return text, model
         return None, None
@@ -271,12 +362,11 @@ class AIRouter:
         self._last_gemini_error = last_err
         return None
 
-    def _ask_qwen(self, prompt: str, system: str = None):
-        """Qwen se jawab lo. Local OpenAI-compatible server is preferred when
-        LOCAL_LLM_BASE_URL is set; otherwise the existing Groq route is used.
-        Fail ho ya token na ho to None
-        (wajah _last_qwen_error me). system=None -> RAMA identity (auto mode);
-        system diya ho to wahi system message jata hai (picked-model mode)."""
+    def _ask_qwen(self, prompt: str, system: str = None, max_tokens: int = 800):
+        """Qwen se jawab lo. Local OpenAI-compatible server preferred hai jab
+        LOCAL_LLM_BASE_URL set ho; warna Groq Qwen3.8-27B. Fail ho ya token
+        na ho to None (wajah _last_qwen_error me). system=None -> RAMA
+        identity (auto mode); system diya ho to wahi (picked-model mode)."""
         local_base = os.getenv("LOCAL_LLM_BASE_URL", "").strip().rstrip("/")
         if local_base:
             body = {
@@ -285,7 +375,7 @@ class AIRouter:
                     {"role": "system", "content": system or QWEN_SYSTEM},
                     {"role": "user", "content": prompt},
                 ],
-                "max_tokens": 500,
+                "max_tokens": max_tokens,
                 "temperature": 0.7,
             }
             headers = {"Content-Type": "application/json", "User-Agent": "RAMA/1.0"}
@@ -317,7 +407,7 @@ class AIRouter:
                 {"role": "system", "content": system or QWEN_SYSTEM},
                 {"role": "user", "content": prompt},
             ],
-            "max_tokens": 300,
+            "max_tokens": max_tokens,
             "temperature": 0.7,
             "top_p": 0.8,
             # NOTE: Groq ko "provider" field nahi chahiye (HF router wala field
@@ -337,7 +427,7 @@ class AIRouter:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=40) as resp:
                 data = json.loads(resp.read().decode())
             text = (data["choices"][0]["message"]["content"] or "").strip()
             if text:
@@ -360,12 +450,97 @@ class AIRouter:
             self._last_qwen_error = self._safe_err(e)
             return None
 
-    def _ask_freellmapi(self, key: str, model: str, prompt: str, system: str = None):
+    def _ask_qwen_stream(self, prompt: str, system: str = None,
+                         max_tokens: int = 800, on_delta=None):
+        """Qwen se STREAMING jawab — token aate hi on_delta(text) bulata hai,
+        taaki user ko jawab banta hua dikhe (perceived speed). <think> block
+        stream me nahi bheja jata. Poora text return hota hai; fail pe None."""
+        token = get_groq_token()
+        if not token:
+            self._last_qwen_error = "no token"
+            return None
+        body = {
+            "model": QWEN_MODEL,
+            "messages": [
+                {"role": "system", "content": system or QWEN_SYSTEM},
+                {"role": "user", "content": prompt},
+            ],
+            "max_tokens": max_tokens,
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "stream": True,
+        }
+        req = urllib.request.Request(
+            QWEN_ROUTER_URL,
+            data=json.dumps(body).encode(),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "User-Agent": "RAMA/1.0",
+            },
+            method="POST",
+        )
+        think = _ThinkFilter()
+        parts = []
+        try:
+            with urllib.request.urlopen(req, timeout=40) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(payload)
+                        delta = (chunk["choices"][0].get("delta") or {}).get("content") or ""
+                    except Exception:
+                        continue
+                    if not delta:
+                        continue
+                    visible = think.feed(delta)
+                    if visible:
+                        parts.append(visible)
+                        if on_delta:
+                            try:
+                                on_delta(visible)
+                            except Exception:
+                                pass
+            tail = think.flush()
+            if tail:
+                parts.append(tail)
+                if on_delta:
+                    try:
+                        on_delta(tail)
+                    except Exception:
+                        pass
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode()[:200]
+            except Exception:
+                detail = ""
+            self._last_qwen_error = self._safe_err(
+                f"HTTP Error {e.code}: {detail or e.reason}")
+            return None
+        except Exception as e:
+            self._last_qwen_error = self._safe_err(e)
+            return None
+        text = "".join(parts).strip()
+        if text:
+            self._last_qwen_error = None
+            return text
+        self._last_qwen_error = "empty stream"
+        return None
+
+    def _ask_freellmapi(self, key: str, model: str, prompt: str, system: str = None,
+                        max_tokens: int = 800):
         """FreeLLMAPI hub se ek model se jawab lo (Chat tab ka picked model);
         fail ho to None. Key kabhi log nahi hoti — yahan kuch log hota hi nahi.
         system=None -> RAMA identity; system diya ho to model apni pehchan se
         jawab deta hai (picked-model mode)."""
         if not key or not model:
+            self._last_freellm_error = "no freellm key"
             return None
         body = {
             "model": model,
@@ -373,36 +548,75 @@ class AIRouter:
                 {"role": "system", "content": system or QWEN_SYSTEM},
                 {"role": "user", "content": prompt},
             ],
-            "max_tokens": 300,
+            "max_tokens": max_tokens,
             "temperature": 0.7,
         }
-        req = urllib.request.Request(
-            FREELLM_BASE + "/v1/chat/completions",
-            data=json.dumps(body).encode(),
-            headers={
-                "Authorization": "Bearer " + key,
-                "Content-Type": "application/json",
-                "User-Agent": "RAMA/1.0",
-            },
-            method="POST",
-        )
+        # Sota hua FreeLLMAPI server (Render free) pehli call pe ~50s le sakta
+        # hai ya 502/503 deta hai — 502/503/504 pe ek retry (server jag raha
+        # hota hai). 401/403 = key galat/purani — retry bekaar, saaf message.
+        for attempt in range(2):
+            req = urllib.request.Request(
+                FREELLM_BASE + "/v1/chat/completions",
+                data=json.dumps(body).encode(),
+                headers={
+                    "Authorization": "Bearer " + key,
+                    "Content-Type": "application/json",
+                    "User-Agent": "RAMA/1.0",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=55) as resp:
+                    data = json.loads(resp.read().decode())
+                text = (data["choices"][0]["message"]["content"] or "").strip()
+                if text:
+                    self._last_freellm_error = None
+                    return text
+                self._last_freellm_error = "empty response"
+                return None
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403):
+                    self._last_freellm_error = (
+                        "FreeLLMAPI key galat hai ya purani/expire ho gayi "
+                        f"(HTTP {e.code}) — RAMA Settings me nayi unified key daalo.")
+                    return None
+                if e.code in (502, 503, 504) and attempt == 0:
+                    self._last_freellm_error = "server jag raha hai, dobara try"
+                    continue
+                self._last_freellm_error = f"HTTP {e.code}"
+                return None
+            except Exception as e:
+                # Timeout/connection — server so raha ho sakta hai
+                self._last_freellm_error = self._safe_err(e).replace(key, "***")
+                return None
+        return None
+
+    def _call_qwen(self, prompt, system=None, max_tokens=800, on_delta=None):
+        """Qwen call — on_delta ho to streaming, warna normal.
+        (Purane test mocks sirf (prompt, system) lete hain — TypeError pe
+        bina max_tokens ke dobara try, taaki signature badalne se kuch toote na.)"""
+        if on_delta is not None:
+            try:
+                return self._ask_qwen_stream(prompt, system=system,
+                                             max_tokens=max_tokens,
+                                             on_delta=on_delta)
+            except TypeError:
+                pass
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                data = json.loads(resp.read().decode())
-            text = (data["choices"][0]["message"]["content"] or "").strip()
-            return text or None
-        except Exception:
-            return None
+            return self._ask_qwen(prompt, system=system, max_tokens=max_tokens)
+        except TypeError:
+            return self._ask_qwen(prompt, system=system)
 
     def _ask_brain(self, prompt: str, model: str = "auto", freellm_key: str = None,
-                   system: str = None):
+                   system: str = None, max_tokens: int = 800, on_delta=None):
         """Brain — (answer_or_None, model_used_or_None).
         model="auto" (Best/autofall): Qwen pehle, phir Gemini (EXISTING behavior).
         Specific model: pehle wahi try karo; fail ho to auto chain (autofall).
         Jo model abhi fail hua, use auto chain me dobara try nahi karte.
         model_used HAMESHA asli model id hai jisne jawab diya.
         system: picked-model mode me neutral system (model apni pehchan se
-        jawab de); None -> RAMA identity (auto mode)."""
+        jawab de); None -> RAMA identity (auto mode).
+        on_delta: Qwen streaming ke liye (token aate hi bulata hai)."""
         self._last_freellm_error = None
         want = (model or "auto").strip()
         tried_qwen = False
@@ -411,16 +625,26 @@ class AIRouter:
             base = want.lower().split("/")[-1]
             if base == "qwen3.8-27b":
                 tried_qwen = True
-                ans = self._ask_qwen(prompt, system=system)
+                ans = self._call_qwen(prompt, system=system,
+                                      max_tokens=max_tokens, on_delta=on_delta)
                 if ans:
                     return ans, QWEN_MODEL
             elif base in GEMINI_MODELS:
                 tried_gemini.add(base)
-                ans = self._ask_gemini_one(prompt, base)
+                try:
+                    ans = self._ask_gemini_one(prompt, base, max_tokens=max_tokens)
+                except TypeError:
+                    ans = self._ask_gemini_one(prompt, base)
                 if ans:
                     return ans, base
             elif freellm_key:
-                ans = self._ask_freellmapi(freellm_key, want, prompt, system=system)
+                try:
+                    ans = self._ask_freellmapi(freellm_key, want, prompt,
+                                               system=system,
+                                               max_tokens=max_tokens)
+                except TypeError:
+                    ans = self._ask_freellmapi(freellm_key, want, prompt,
+                                               system=system)
                 if ans:
                     return ans, want
             else:
@@ -429,12 +653,31 @@ class AIRouter:
                 self._last_freellm_error = "no freellm key"
         # Auto chain: Qwen pehle (agar abhi try nahi hua), phir Gemini.
         if not tried_qwen:
-            ans = self._ask_qwen(prompt, system=system)
+            ans = self._call_qwen(prompt, system=system,
+                                  max_tokens=max_tokens, on_delta=on_delta)
             if ans:
                 return ans, QWEN_MODEL
-        ans, used = self._ask_gemini(prompt, skip=tried_gemini)
+        try:
+            ans, used = self._ask_gemini(prompt, skip=tried_gemini,
+                                         max_tokens=max_tokens)
+        except TypeError:
+            ans, used = self._ask_gemini(prompt, skip=tried_gemini)
         if ans:
             return ans, used
+        return None, None
+
+    def ask_text(self, prompt: str, system: str = None,
+                 max_tokens: int = 1200, clean: bool = True):
+        """Task executor / research ke liye seedha brain call (auto chain:
+        Qwen -> Gemini). Returns (text_or_None, model_used_or_None).
+        clean=False code ke liye hai — warna a[1] jaise code hisse
+        citation samajh ke kat jayenge; sirf <think> block hat-ta hai."""
+        text, used = self._ask_brain(prompt, model="auto", system=system,
+                                     max_tokens=max_tokens)
+        if text:
+            if clean:
+                return _clean_answer(text), used
+            return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip(), used
         return None, None
 
     def _brain_out(self, answer: str, sources, model_used):
@@ -458,53 +701,83 @@ class AIRouter:
         return out
 
     def answer(self, question: str, db, history=None, mode: str = "fast",
-               model: str = "auto", freellm_key: str = None) -> dict:
-        """Sawal ka jawab do -> {answer, sources, brain, model_used, debug?}.
+               model: str = "auto", freellm_key: str = None,
+               on_activity=None, on_delta=None) -> dict:
+        """Sawal ka jawab do -> {answer, sources, brain, model_used, activity, debug?}.
         mode: fast | deep. model: "auto" (Best/autofall — Qwen pehle) ya koi
         model id (pehle wahi, fail ho to autofall). freellm_key: FreeLLMAPI
         unified key (header se aati hai, kabhi save nahi hoti).
         Picked model: koi fixed RAMA text / memory shortcut / web snippet
-        nahi — model khud apni pehchan se jawab deta hai (neutral prompt)."""
+        nahi — model khud apni pehchan se jawab deta hai (neutral prompt).
+        on_activity(stage, label, detail): live progress (thinking/searching/
+        sources/analysing/generating/processing) — frontend ko dikhta hai.
+        on_delta(text): Qwen streaming token (jawab banta hua dikhta hai)."""
+        activity = []
+
+        def emit(stage, label, detail=""):
+            event = {"stage": stage, "label": label}
+            if detail:
+                event["detail"] = detail
+            activity.append(event)
+            if on_activity:
+                try:
+                    on_activity(stage, label, detail)
+                except Exception:
+                    pass
+
+        def done(result):
+            result.setdefault("activity", activity)
+            return result
+
         question = (question or "").strip()
         if not question:
-            return {"answer": "Kuch poochho to sahi! 😊", "sources": []}
+            return done({"answer": "Kuch poochho to sahi! 😊", "sources": []})
+        emit("thinking", "Soch raha hoon…")
         # Picked model (Best nahi): model khud jawab de — koi fixed RAMA text
         # nahi, koi memory shortcut nahi, aur "You are RAMA" prompt bhi nahi.
         picked = bool(model) and model.strip().lower() != "auto"
-        system_prompt = (
-            NEUTRAL_SYSTEM if picked
-            else (DEEP_PROMPT if mode == "deep" else FAST_PROMPT)
-        )
+        intent = search_intent(question)
+        if picked:
+            system_prompt = NEUTRAL_SYSTEM
+        elif intent["code"]:
+            system_prompt = CODING_PROMPT
+        else:
+            system_prompt = DEEP_PROMPT if mode == "deep" else FAST_PROMPT
+        if intent["copy_format"]:
+            system_prompt = system_prompt + COPY_INSTRUCTION
+        # Coding/deep jawab lambe hote hain; fast chat chhota aur tez
+        max_tokens = 1600 if (intent["code"] or mode == "deep") else 700
 
         # 1a. AI ka naam poochh raha hai (sirf auto mode me fixed jawab)
         if not picked and _is_ai_name_question(question):
-            return {"answer": "Main Rama hoon. 😊 Tumhara AI dost!", "sources": []}
+            return done({"answer": "Main Rama hoon. 😊 Tumhara AI dost!", "sources": []})
 
         # 1a2. RAMA ko kisne banaya — fixed jawab, warna Qwen/Gemini alag-alag batate hain
         if not picked and _is_creator_question(question):
-            return {"answer": "Mujhe Satya ne banaya hai — main RAMA, unka AI assistant hoon. 😊", "sources": []}
+            return done({"answer": "Mujhe Satya ne banaya hai — main RAMA, unka AI assistant hoon. 😊", "sources": []})
 
         # 1b. User ka naam — memory se, kabhi web search nahi
         if not picked and _is_user_name_question(question):
             mem = get_memory(db, "user_name")
             if mem:
-                return {"answer": f"Tumhara naam {mem.value} hai. 😊", "sources": []}
-            return {
+                return done({"answer": f"Tumhara naam {mem.value} hai. 😊", "sources": []})
+            return done({
                 "answer": "Mujhe tumhara naam abhi pata nahi. Batao — 'mera naam X hai' likh ke yaad kara do!",
                 "sources": [],
-            }
+            })
 
         # 1c. Natural greeting — friendly reply, no web search, no Gemini
         # (sirf auto mode; picked model khud greeting ka jawab dega)
         if not picked and _is_greeting(question):
-            return {
+            return done({
                 "answer": "Hello! 👋 Kaise ho? Batao, main tumhari kya madad kar sakta hoon?",
                 "sources": [],
-            }
+            })
 
         # 2. Personal memory pehle — >= 2 content words match ho to seedha wahi jawab
-        # (sirf auto mode; picked model khud jawab dega, memory se nahi)
-        if not picked:
+        # (sirf auto mode; picked model khud jawab dega, memory se nahi;
+        #  explicit search bola ho to memory shortcut nahi — web hi chalega)
+        if not picked and not intent["explicit"]:
             try:
                 memories = search_memories(db, question)
             except Exception:
@@ -514,49 +787,72 @@ class AIRouter:
                 hay_words = set(content_words(f"{mem.key} {mem.value}"))
                 overlap = q_words & hay_words
                 if len(overlap) >= 2:
-                    return {"answer": _clean_answer(mem.value), "sources": []}
+                    emit("processing", "Yaad se jawab mila")
+                    return done({"answer": _clean_answer(mem.value), "sources": []})
 
-        # 3. Current/factual sawal — web search
+        # 3. Web search — explicit bola ho, current/factual ho, ya coding
+        #    docs/error wala sawal ho. Sources se synthesis, citations ke saath.
         sources = []
-        if _needs_fresh_info(question):
-            if not picked:
+        if intent["needs_search"]:
+            query = clean_search_query(question)
+            emit("searching", "Web pe search kar raha hoon…", query)
+            # 11 Dec feature: Gemini Google Search grounding pehle try karo
+            # (citations ke saath). Na chale (region/key) to neeche parallel
+            # free web search chalega — jawab khaali nahi rahega.
+            if not picked and not intent["code"] and not intent["copy_format"]:
                 try:
                     grounded = gemini_grounded_search(question)
                 except Exception:
                     grounded = None
                 if grounded and grounded.get("answer"):
-                    return self._brain_out(
-                        grounded["answer"],
-                        grounded.get("sources", []),
-                        grounded.get("model"),
-                    )
+                    emit("sources", f"{len(grounded.get('sources', []))} sources mile",
+                         "Google Search grounding")
+                    emit("generating", "Jawab likh raha hoon…")
+                    return done(self._brain_out(
+                        grounded["answer"], grounded.get("sources", []),
+                        grounded.get("model")))
             try:
-                results = web_search(question)
+                results = web_search(query, max_results=8, intent=intent)
             except Exception:
                 results = []
             if results:
                 sources = results
+                emit("sources", f"{len(results)} sources mile",
+                     ", ".join(sorted({r.get("source", "") for r in results
+                                       if r.get("source")}))[:120])
+                emit("analysing", "Sources ko padh ke jawab bana raha hoon…")
                 web_text = "\n".join(
-                    f"- {r.get('title', '')}: {r.get('snippet', '')}" for r in results[:3]
+                    f"[{i + 1}] {r.get('title', '')} ({r.get('source', '')}): "
+                    f"{r.get('snippet', '')}"
+                    for i, r in enumerate(results[:6])
                 )
-                # Web jawab ko brain se process karwao (saaf, seedha jawab)
+                emit("generating", "Jawab likh raha hoon…")
                 brain_answer, model_used = self._ask_brain(
                     f"{system_prompt}\n\n"
-                    f"Search results:\n{web_text}\n\n"
+                    f"Web search results:\n{web_text}\n\n"
                     f"Question: {question}\n\n"
-                    "Answer ONLY from the search results above. "
-                    "If the search results do not contain the answer, say you don't know.",
+                    "Answer mainly from the search results above, in the same "
+                    "language as the question (Hindi/Hinglish/English). "
+                    "Combine facts from multiple sources when they agree; if "
+                    "sources disagree, say so. Mention the source name "
+                    "(like 'India Today ke mutabik') for key facts. "
+                    "Do not invent facts, dates or numbers that are not in "
+                    "the results. If the results do not contain the answer, "
+                    "say so honestly.",
                     model=model, freellm_key=freellm_key,
                     system=NEUTRAL_SYSTEM if picked else None,
+                    max_tokens=max_tokens, on_delta=on_delta,
                 )
                 if brain_answer:
-                    return self._brain_out(brain_answer, sources, model_used)
-                # Brain nahi chala to seedha web snippet do (sirf auto mode;
+                    return done(self._brain_out(brain_answer, sources, model_used))
+                # Brain nahi chala to sources ka saaf summary do (sirf auto;
                 # picked mode me snippet nahi — aage brain dobara try hoga)
                 if not picked:
-                    first = results[0].get("snippet", "").strip()
-                    if first:
-                        return {"answer": _clean_answer(first), "sources": sources}
+                    emit("processing", "Brain slow hai — sources ka summary de raha hoon")
+                    return done({"answer": _sources_summary(results),
+                                 "sources": sources})
+            else:
+                emit("sources", "Web pe kuch nahi mila — apne knowledge se jawab de raha hoon")
 
         # 4. Warna brain se jawab (Qwen pehle, Gemini fallback)
         history_text = ""
@@ -577,39 +873,44 @@ class AIRouter:
             f"Question: {question}\n\n"
             "Answer in the same language as the question (Hindi/Hinglish/English)."
         )
+        emit("generating", "Jawab likh raha hoon…")
         brain_answer, model_used = self._ask_brain(
             prompt, model=model, freellm_key=freellm_key,
             system=NEUTRAL_SYSTEM if picked else None,
+            max_tokens=max_tokens, on_delta=on_delta,
         )
         if brain_answer:
-            return self._brain_out(brain_answer, sources, model_used)
+            return done(self._brain_out(brain_answer, sources, model_used))
 
         # 5. Last fallback — web search ya imaandaar "nahi pata"
         # Picked mode: chuna hua model + autofall sab fail — koi snippet nahi,
-        # saaf batao ki model nahi chala.
+        # saaf batao ki model nahi chala (key galat ho to wahi batao).
         if picked:
             debug = {"qwen": self._last_qwen_error, "gemini": self._last_gemini_error}
             if self._last_freellm_error:
                 debug["freellm"] = self._last_freellm_error
-            return {
-                "answer": "Ye model abhi jawab nahi de pa raha. Dobara try karo, ya Best (auto) pe wapas jao!",
-                "sources": [],
-                "debug": debug,
-            }
+            if self._last_freellm_error and "key galat" in self._last_freellm_error:
+                answer_text = (self._last_freellm_error
+                               + " Tab tak Best (auto) mode chalega.")
+            else:
+                answer_text = ("Ye model abhi jawab nahi de pa raha. Dobara try karo, "
+                               "ya Best (auto) pe wapas jao!")
+            return done({"answer": answer_text, "sources": [], "debug": debug})
         if not sources:
+            emit("searching", "Web pe search kar raha hoon…")
             try:
-                sources = web_search(question)
+                sources = web_search(clean_search_query(question),
+                                     max_results=8, intent=intent)
             except Exception:
                 sources = []
         if sources:
-            first = sources[0].get("snippet", "").strip()
-            if first:
-                return {"answer": _clean_answer(first), "sources": sources}
+            emit("processing", "Sources ka summary de raha hoon")
+            return done({"answer": _sources_summary(sources), "sources": sources})
         debug = {"qwen": self._last_qwen_error, "gemini": self._last_gemini_error}
         if self._last_freellm_error:
             debug["freellm"] = self._last_freellm_error
-        return {
+        return done({
             "answer": "Mujhe iska sahi jawab nahi pata. Dobara poochho ya kuch aur poochho!",
             "sources": [],
             "debug": debug,
-        }
+        })

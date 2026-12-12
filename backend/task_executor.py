@@ -1,327 +1,458 @@
-"""Safe, model-driven task execution for Rama.
+"""Rama — Task Executor (safe, in-app tasks, live steps).
 
-The executor deliberately exposes a small allowlist of abilities. It does not
-run arbitrary shell commands. File writes are opt-in through the environment.
+POST /tasks/execute turant {job_id, status:"running"} deta hai; kaam
+background thread me chalta hai aur har step live update hota hai
+(GET /tasks/{job_id} poll karo).
+
+Safe tasks hi chalte hain:
+- research      : multi-source web research + synthesis
+- read_url      : URL padh ke summary
+- code          : code error analysis + static check (Python syntax/AST)
+                  + fixed code (brain se) — code RUN nahi hota
+- design        : portfolio/website/app design ka poora HTML/CSS/JS code
+- generate      : koi bhi code/content generation (brain se)
+- summarize     : lambe text ki summary
+- security      : fraud/spam/link risk scan (text)
+- automation    : instant-reply/FAQ/automation plan + ready templates
+- general       : brain se seedha jawab
+
+Koi arbitrary shell command, remote PC ya device control NAHI hai —
+suraksha ke liye. Kind na diya ho to task ke shabdon se guess hota hai.
 """
+import ast
+import re
+import threading
+import time
+import uuid
 
-import asyncio
-import json
-import os
-from html.parser import HTMLParser
-from datetime import datetime, timezone
-from pathlib import Path
-from urllib.parse import quote_plus
-from urllib.request import Request, urlopen
-from uuid import uuid4
+from security_analyze import analyze_text
+from url_reader import UrlReadError, read_url
+from web_search import clean_search_query, research_search, search_intent
 
-from playwright.async_api import async_playwright
-from google_grounding import gemini_grounded_search
-from web_search import web_search
+MAX_JOBS = 30
+JOBS = {}
+JOBS_LOCK = threading.Lock()
 
-TASKS = {}
-TASK_LOCK = asyncio.Lock()
-MAX_STEPS = 8
-MAX_FILE_BYTES = 200_000
+_URL_RE = re.compile(r"https?://[^\s<>()\"']+|www\.[^\s<>()\"']+", re.I)
 
-
-def timestamp():
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _workspace() -> Path:
-    root = Path(os.getenv("RAMA_WORKSPACE", os.getcwd())).expanduser().resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    return root
-
-
-def _safe_path(relative: str) -> Path:
-    candidate = (_workspace() / str(relative).lstrip("/\\")).resolve()
-    if candidate != _workspace() and _workspace() not in candidate.parents:
-        raise ValueError("Path workspace ke bahar hai")
-    return candidate
+_KIND_GUESS = [
+    ("read_url", re.compile(r"\b(url|link|website|page)\b.{0,20}\b(padho|padh|read|kholo|summary)\b"
+                            r"|\b(padho|read)\b.{0,20}\b(url|link|website|page)\b", re.I)),
+    ("security", re.compile(r"\b(fraud|spam|scam|phishing|safe hai|check karo ye message|"
+                            r"ye message|link check|risk)\b", re.I)),
+    ("research", re.compile(r"\b(research|khoj|jaankari|jankari|information|"
+                            r"pata karo|dhundho|dhoondho|search)\b", re.I)),
+    ("design", re.compile(r"\b(portfolio|website|web ?site|landing page|app design|"
+                          r"ui design|design banao|design bana)\b", re.I)),
+    ("code", re.compile(r"\b(code|error|bug|debug|fix|python|javascript|program|"
+                        r"function|traceback|exception)\b", re.I)),
+    ("summarize", re.compile(r"\b(summary|summarize|sankshep|short me|chhota karo)\b", re.I)),
+    ("automation", re.compile(r"\b(automation|auto reply|instant reply|faq|"
+                              r"welcome message|away message)\b", re.I)),
+]
 
 
-async def web_research(query):
-    grounded = await asyncio.to_thread(gemini_grounded_search, query)
-    if grounded:
+def guess_kind(task: str) -> str:
+    text = task or ""
+    if _URL_RE.search(text) and len(text) < 300:
+        # Sirf URL (ya URL + chhoti baat) -> URL padho
+        return "read_url"
+    for kind, pattern in _KIND_GUESS:
+        if pattern.search(text):
+            return kind
+    return "general"
+
+
+def _prune():
+    with JOBS_LOCK:
+        if len(JOBS) <= MAX_JOBS:
+            return
+        old = sorted(JOBS.values(), key=lambda j: j["created"])[:len(JOBS) - MAX_JOBS]
+        for job in old:
+            JOBS.pop(job["job_id"], None)
+
+
+def _step(job, label, detail=""):
+    step = {"label": label, "status": "running", "detail": detail}
+    with JOBS_LOCK:
+        job["steps"].append(step)
+    return step
+
+
+def _finish(step, status="done", detail=""):
+    step["status"] = status
+    if detail:
+        step["detail"] = detail
+
+
+def create_job(task: str, kind: str = None, brain=None) -> dict:
+    """Job banao, background me chalao, turant {job_id, status} do.
+    brain: ai_router.AIRouter instance (ask_text ke liye)."""
+    task = (task or "").strip()
+    kind = (kind or "").strip().lower() or guess_kind(task)
+    if kind not in ("research", "read_url", "code", "design", "generate",
+                    "summarize", "security", "automation", "general"):
+        kind = guess_kind(task)
+    _prune()
+    job_id = uuid.uuid4().hex[:12]
+    job = {
+        "job_id": job_id, "task": task, "kind": kind,
+        "status": "running", "steps": [], "result": None,
+        "error": None, "created": time.time(), "finished": None,
+    }
+    with JOBS_LOCK:
+        JOBS[job_id] = job
+    t = threading.Thread(target=_run_job, args=(job, brain), daemon=True)
+    t.start()
+    return {"job_id": job_id, "status": "running", "kind": kind}
+
+
+def get_job(job_id: str):
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            return None
+        end = job["finished"] or time.time()
         return {
-            "answer": grounded.get("answer", ""),
-            "sources": grounded.get("sources", []),
-            "search_queries": grounded.get("search_queries", []),
-            "model": grounded.get("model"),
-            "provider": "gemini_google_search",
+            "job_id": job["job_id"],
+            "task": job["task"],
+            "kind": job["kind"],
+            "status": job["status"],
+            "steps": [dict(s) for s in job["steps"]],
+            "result": job["result"],
+            "error": job["error"],
+            "elapsed": round(end - job["created"], 1),
         }
-    # Render/free instances may not have Chromium downloaded. Use the
-    # dependency-free search path first, then keep browser search as fallback.
-    lightweight = await asyncio.to_thread(web_search, query)
-    if lightweight:
-        return lightweight[:5]
-    html_results = await asyncio.to_thread(_html_search, query)
-    if html_results:
-        return html_results[:5]
-    if os.getenv("RAMA_USE_BROWSER_SEARCH", "false").lower() != "true":
-        return [{
-            "title": f"Google search: {query}",
-            "url": "https://www.google.com/search?q=" + quote_plus(str(query)),
-            "snippet": "Search results open karne ke liye link use karo.",
-            "source": "google.com",
-        }]
-    results = []
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+
+
+def _brain_text(brain, prompt, system=None, max_tokens=1600, clean=True):
+    if brain is None:
+        return None, None
+    try:
+        return brain.ask_text(prompt, system=system,
+                              max_tokens=max_tokens, clean=clean)
+    except Exception:
+        return None, None
+
+
+def _run_job(job, brain):
+    try:
+        kind = job["kind"]
+        task = job["task"]
+        if kind == "research":
+            result = _do_research(job, task, brain)
+        elif kind == "read_url":
+            result = _do_read_url(job, task, brain)
+        elif kind == "code":
+            result = _do_code(job, task, brain)
+        elif kind == "design":
+            result = _do_design(job, task, brain)
+        elif kind == "summarize":
+            result = _do_summarize(job, task, brain)
+        elif kind == "security":
+            result = _do_security(job, task)
+        elif kind == "automation":
+            result = _do_automation(job, task, brain)
+        elif kind == "generate":
+            result = _do_generate(job, task, brain)
+        else:
+            result = _do_general(job, task, brain)
+        with JOBS_LOCK:
+            job["status"] = "done"
+            job["result"] = result
+    except Exception as e:
+        with JOBS_LOCK:
+            job["status"] = "error"
+            job["error"] = f"Task ruk gaya: {type(e).__name__}: {str(e)[:200]}"
+    finally:
+        with JOBS_LOCK:
+            job["finished"] = time.time()
+
+
+# --------------------------------------------------------------- task kinds
+
+def research_with_activity(query, brain, max_sources=12, emit=None):
+    """Research core — /research endpoint aur task executor dono use karte hain.
+    emit(stage, label, detail) live activity ke liye."""
+    def _emit(stage, label, detail=""):
+        if emit:
+            try:
+                emit(stage, label, detail)
+            except Exception:
+                pass
+
+    _emit("thinking", "Research plan bana raha hoon…")
+    search_q = clean_search_query(query)
+    _emit("searching", "Kai sources pe search kar raha hoon…",
+          "web + news + Wikipedia + GitHub")
+    sources = research_search(search_q, max_sources=max_sources)
+    if not sources:
+        _emit("sources", "Web pe sources nahi mile")
+        text, used = _brain_text(
+            brain,
+            f"Question: {query}\n\nWeb search se kuch nahi mila. Apne "
+            "knowledge se jawab do aur saaf batao ki ye web-verified nahi hai. "
+            "Answer in the same language as the question.")
+        return {
+            "query": query, "sources": [],
+            "analysis": text or "Is topic pe abhi jaankari nahi mil payi. "
+                                "Thodi der baad dobara try karo.",
+            "model_used": used,
+        }
+    _emit("sources", f"{len(sources)} sources mile",
+          ", ".join(sorted({s.get('source', '') for s in sources
+                            if s.get('source')}))[:140])
+    _emit("analysing", "Sources ko compare karke analysis bana raha hoon…")
+    web_text = "\n".join(
+        f"[{i + 1}] {s.get('title', '')} ({s.get('source', '')}): "
+        f"{s.get('snippet', '')}"
+        for i, s in enumerate(sources))
+    _emit("generating", "Final analysis likh raha hoon…")
+    text, used = _brain_text(
+        brain,
+        f"Research question: {query}\n\nSources:\n{web_text}\n\n"
+        "Write a clear research analysis in the same language as the "
+        "question (Hindi/Hinglish/English): main findings first, then "
+        "details. Mention source names for key facts. If sources "
+        "disagree, point it out. Do not invent facts not in the sources.",
+        max_tokens=1800)
+    if not text:
+        # Brain fail — sources ka saaf summary hi analysis hai
+        lines = [f"• {s.get('title', '')} ({s.get('source', '')})\n"
+                 f"  {(s.get('snippet') or '')[:280]}" for s in sources[:6]]
+        text = "Sources se ye mila:\n\n" + "\n\n".join(lines)
+    return {"query": query, "sources": sources, "analysis": text,
+            "model_used": used}
+
+
+def _do_research(job, task, brain):
+    activity_steps = {}
+
+    def emit(stage, label, detail=""):
+        # Har stage ka ek step — naya stage aaye to purana done
+        for s in activity_steps.values():
+            if s["status"] == "running":
+                _finish(s)
+        activity_steps[stage] = _step(job, label, detail)
+
+    result = research_with_activity(task, brain, emit=emit)
+    for s in activity_steps.values():
+        if s["status"] == "running":
+            _finish(s)
+    return {"kind": "research", "answer": result["analysis"],
+            "sources": result["sources"], "model_used": result["model_used"]}
+
+
+def _do_read_url(job, task, brain):
+    m = _URL_RE.search(task)
+    if not m:
+        raise ValueError("Task me koi URL nahi mila — link paste karke bhejo.")
+    url = m.group(0).rstrip(".,)")
+    step = _step(job, "URL khol raha hoon…", url[:120])
+    try:
+        page = read_url(url)
+    except UrlReadError as e:
+        _finish(step, "failed", str(e))
+        raise ValueError(str(e))
+    _finish(step, "done", page.get("title") or page["final_url"])
+    step = _step(job, "Page ka summary bana raha hoon…",
+                 f"{page['chars']} characters mile")
+    text, used = _brain_text(
+        brain,
+        f"Web page title: {page.get('title', '')}\nURL: {page['final_url']}\n\n"
+        f"Page text:\n{page['text'][:9000]}\n\n"
+        "Is page ka saaf summary do Hinglish me: page kis baare me hai, "
+        "main points bullet me, aur koi important date/number ho to wo bhi.")
+    _finish(step)
+    return {
+        "kind": "read_url",
+        "answer": text or page["summary"],
+        "title": page.get("title", ""),
+        "url": page["final_url"],
+        "links": page["links"][:20],
+        "model_used": used,
+    }
+
+
+def _static_check_code(task: str):
+    """Code block nikalo, Python ho to syntax/AST check karo (run NAHI)."""
+    blocks = re.findall(r"```(?:\w+)?\n(.*?)```", task, flags=re.S)
+    code = max(blocks, key=len) if blocks else ""
+    findings = []
+    if not code:
+        return "", findings
+    try:
+        tree = ast.parse(code)
+        findings.append("Python syntax sahi hai (parse ho gaya).")
+        funcs = [n.name for n in ast.walk(tree)
+                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        if funcs:
+            findings.append(f"Functions mile: {', '.join(funcs[:10])}")
+        # Aam galtiyaan
+        if re.search(r"except\s*:", code):
+            findings.append("Bare 'except:' hai — specific exception pakdo, warna asli error chhup jata hai.")
+        if re.search(r"\beval\s*\(|\bexec\s*\(", code):
+            findings.append("eval/exec use ho raha hai — suraksha risk, ho sake to hatao.")
+        if re.search(r"(password|api[_-]?key|secret|token)\s*=\s*['\"][^'\"]+['\"]",
+                     code, flags=re.I):
+            findings.append("Code me password/key seedha likha hai — env variable me rakho, share mat karo.")
+    except SyntaxError as e:
+        findings.append(f"Python syntax error — line {e.lineno}: {e.msg}")
+    return code, findings
+
+
+def _do_code(job, task, brain):
+    step = _step(job, "Code check kar raha hoon (static check, run nahi hota)…")
+    code, findings = _static_check_code(task)
+    _finish(step, "done",
+            " · ".join(findings)[:300] if findings else "Code block nahi mila — sawal se samjhunga")
+    sources = []
+    intent = search_intent(task)
+    if intent["code"]:
+        step = _step(job, "GitHub/docs pe related jaankari dhundh raha hoon…")
         try:
-            page = await browser.new_page()
-            url = "https://html.duckduckgo.com/html/?q=" + quote_plus(query)
-            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            items = page.locator(".result")
-            for i in range(min(await items.count(), 5)):
-                item = items.nth(i)
-                link = item.locator("a.result__a")
-                title = (await link.inner_text()).strip()
-                href = await link.get_attribute("href")
-                snippet = ""
-                snip = item.locator(".result__snippet")
-                if await snip.count():
-                    snippet = (await snip.first.inner_text()).strip()
-                if title and href:
-                    results.append({"title": title, "url": href, "snippet": snippet})
-        finally:
-            await browser.close()
-    return results
+            from web_search import web_search
+            sources = web_search(clean_search_query(task)[:120],
+                                 max_results=5, intent=intent)
+        except Exception:
+            sources = []
+        _finish(step, "done", f"{len(sources)} sources mile" if sources else "Sources nahi mile")
+    step = _step(job, "Error ki wajah + fixed code bana raha hoon…")
+    src_text = ""
+    if sources:
+        src_text = "\n\nRelated sources:\n" + "\n".join(
+            f"- {s.get('title', '')} ({s.get('source', '')}): {s.get('snippet', '')}"
+            for s in sources[:4])
+    text, used = _brain_text(
+        brain,
+        f"Task/question:\n{task}\n\nStatic check findings: "
+        f"{'; '.join(findings) if findings else 'none'}{src_text}\n\n"
+        "Jawab Hinglish me do: 1) Error/problem ki asli wajah, "
+        "2) Poora fixed code ek fenced code block me, "
+        "3) Kya badla aur kyun — short me. "
+        "Code run karne ka daava mat karo.",
+        system=("You are RAMA, an expert senior software developer and "
+                "debugger. Never invent APIs that do not exist."),
+        max_tokens=2000, clean=False)
+    _finish(step)
+    if not text:
+        answer = ("Brain abhi jawab nahi de pa raha. Static check se ye mila:\n- "
+                  + "\n- ".join(findings)) if findings else \
+            "Brain abhi jawab nahi de pa raha — thodi der baad dobara try karo."
+        return {"kind": "code", "answer": answer, "findings": findings,
+                "sources": sources, "model_used": used}
+    return {"kind": "code", "answer": text, "findings": findings,
+            "sources": sources, "model_used": used}
 
 
-class _DuckParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.results = []
-        self._current = None
-        self._capture = None
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if tag == "a" and "result__a" in attrs.get("class", ""):
-            self._current = {"title": "", "url": attrs.get("href", ""), "snippet": ""}
-            self._capture = "title"
-        elif tag in {"a", "div"} and "result__snippet" in attrs.get("class", "") and self._current:
-            self._capture = "snippet"
-
-    def handle_data(self, data):
-        if self._current and self._capture:
-            self._current[self._capture] += data
-
-    def handle_endtag(self, tag):
-        if tag == "a" and self._current and self._capture == "title":
-            self._capture = None
-        if tag == "div" and self._current and self._capture == "snippet":
-            item = {key: value.strip() for key, value in self._current.items()}
-            if item["title"] and item["url"]:
-                self.results.append(item)
-            self._current = None
-            self._capture = None
+def _do_design(job, task, brain):
+    step = _step(job, "Design plan bana raha hoon…")
+    _finish(step)
+    step = _step(job, "Poora HTML/CSS/JS code likh raha hoon…")
+    text, used = _brain_text(
+        brain,
+        f"Design task: {task}\n\n"
+        "Ek hi HTML file me poora, chalne wala design banao: modern look, "
+        "mobile-first responsive, sundar colors/gradient, smooth animation. "
+        "Pehle 2-3 line me batao design kaisa hai, phir poora code ek "
+        "fenced html code block me do. Koi external paid cheez nahi — "
+        "sirf HTML/CSS/JS. Jawab Hinglish me, code comments simple English me.",
+        system=("You are RAMA, an expert web/app UI designer and frontend "
+                "developer."),
+        max_tokens=3000, clean=False)
+    _finish(step)
+    if not text:
+        raise ValueError("Brain abhi design nahi bana pa raha — dobara try karo.")
+    return {"kind": "design", "answer": text, "model_used": used,
+            "note": "Code ko .html file me save karke browser me kholo. "
+                    "Phone pe app jaisa chahiye to PWA bana ke install karo."}
 
 
-def _html_search(query):
-    url = "https://html.duckduckgo.com/html/?q=" + quote_plus(str(query))
-    req = Request(url, headers={"User-Agent": "RAMA/1.0"})
-    try:
-        with urlopen(req, timeout=20) as response:
-            parser = _DuckParser()
-            parser.feed(response.read().decode("utf-8", "replace"))
-            return parser.results
-    except Exception:
-        return []
+def _do_generate(job, task, brain):
+    step = _step(job, "Bana raha hoon…")
+    text, used = _brain_text(
+        brain,
+        f"Task: {task}\n\nPoora, ready-to-use jawab do Hinglish me. "
+        "Code ho to fenced code block me do.",
+        max_tokens=2500, clean=False)
+    _finish(step)
+    if not text:
+        raise ValueError("Brain abhi jawab nahi de pa raha — dobara try karo.")
+    return {"kind": "generate", "answer": text, "model_used": used}
 
 
-async def list_files(path="."):
-    root = _safe_path(path)
-    if not root.is_dir():
-        raise ValueError("Directory nahi mili")
-    files = []
-    for item in sorted(root.rglob("*")):
-        if item.is_file() and ".git" not in item.parts:
-            files.append(str(item.relative_to(_workspace())))
-            if len(files) >= 200:
-                break
-    return files
+def _do_summarize(job, task, brain):
+    step = _step(job, "Summary bana raha hoon…")
+    text, used = _brain_text(
+        brain,
+        f"Is text ki saaf summary do Hinglish me — main points bullet me:\n\n{task[:12000]}",
+        max_tokens=1000)
+    _finish(step)
+    if not text:
+        raise ValueError("Brain abhi summary nahi bana pa raha — dobara try karo.")
+    return {"kind": "summarize", "answer": text, "model_used": used}
 
 
-async def read_file(path):
-    target = _safe_path(path)
-    if not target.is_file():
-        raise ValueError("File nahi mili")
-    if target.stat().st_size > MAX_FILE_BYTES:
-        raise ValueError("File bahut badi hai")
-    return target.read_text(encoding="utf-8", errors="replace")
+def _do_security(job, task):
+    step = _step(job, "Fraud/spam ke signs check kar raha hoon…")
+    result = analyze_text(task)
+    _finish(step, "done",
+            f"Risk: {result['risk_level']} ({result['risk_score']}/100)")
+    return {"kind": "security", "answer": result["advice"],
+            "security": result}
 
 
-async def write_file(path, content):
-    if os.getenv("RAMA_ALLOW_FILE_WRITE", "false").lower() != "true":
-        raise PermissionError("File writing disabled hai; RAMA_ALLOW_FILE_WRITE=true set karo")
-    target = _safe_path(path)
-    text = str(content)
-    if len(text.encode("utf-8")) > MAX_FILE_BYTES:
-        raise ValueError("File bahut badi hai")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding="utf-8")
-    return {"path": str(target.relative_to(_workspace())), "bytes": len(text.encode("utf-8"))}
+def _do_automation(job, task, brain):
+    step = _step(job, "Automation plan + ready templates bana raha hoon…")
+    text, used = _brain_text(
+        brain,
+        f"Automation task: {task}\n\n"
+        "Ek practical plan do Hinglish me:\n"
+        "1) Official/safe tareeka kya hai (WhatsApp Business Away Message, "
+        "Instagram Welcome/FAQ/Instant Reply, YouTube community post — jo "
+        "lage). Unofficial bot/automation suggest MAT karo (ban risk).\n"
+        "2) Ready-to-paste message templates (welcome, away, FAQ jawab) — "
+        "copy format me, alag-alag code block me taaki copy aasan ho.\n"
+        "3) Step-by-step setup (phone se, 1-2-3 me).",
+        max_tokens=1800)
+    _finish(step)
+    if not text:
+        raise ValueError("Brain abhi plan nahi bana pa raha — dobara try karo.")
+    return {"kind": "automation", "answer": text, "model_used": used}
 
 
-async def http_get(url):
-    if not (url.startswith("https://") or url.startswith("http://")):
-        raise ValueError("Sirf http/https URL allowed hai")
-    req = Request(url, headers={"User-Agent": "RAMA/1.0"})
-    with urlopen(req, timeout=20) as response:
-        body = response.read(MAX_FILE_BYTES + 1)
-        if len(body) > MAX_FILE_BYTES:
-            raise ValueError("Response bahut badi hai")
-        return {"status": response.status, "url": response.geturl(), "body": body.decode("utf-8", errors="replace")}
-
-
-async def github_search(query):
-    """Search public GitHub repositories and return compact results."""
-    url = "https://api.github.com/search/repositories?q=" + quote_plus(str(query)) + "&per_page=5"
-    req = Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "RAMA/1.0"})
-    with urlopen(req, timeout=20) as response:
-        data = json.loads(response.read().decode())
-    return [
-        {
-            "name": item.get("full_name"),
-            "description": item.get("description"),
-            "url": item.get("html_url"),
-            "stars": item.get("stargazers_count", 0),
-        }
-        for item in data.get("items", [])[:5]
-    ]
-
-
-ABILITIES = {
-    "web_research": web_research,
-    "list_files": list_files,
-    "read_file": read_file,
-    "write_file": write_file,
-    "http_get": http_get,
-    "github_search": github_search,
-}
-
-ABILITY_DESCRIPTIONS = {
-    "web_research": "Search the public web with Gemini Google Search grounding and return a synthesized answer with sources.",
-    "list_files": "List files inside the configured Rama workspace.",
-    "read_file": "Read a UTF-8 text file inside the workspace.",
-    "write_file": "Write a text file inside the workspace (requires explicit server opt-in).",
-    "http_get": "Fetch a small HTTP/HTTPS resource.",
-    "github_search": "Search public GitHub repositories by keyword.",
-}
-
-
-def _extract_json(text):
-    text = (text or "").strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        raise ValueError("Model ne valid JSON plan nahi diya")
-    return json.loads(text[start:end + 1])
-
-
-def _local_plan(instruction, allowed):
-    base = os.getenv("LOCAL_LLM_BASE_URL", "http://localhost:11434/v1").rstrip("/")
-    model = os.getenv("LOCAL_LLM_MODEL", "qwen2.5:27b")
-    prompt = {
-        "model": model,
-        "temperature": 0.1,
-        "max_tokens": 700,
-        "messages": [
-            {"role": "system", "content": "You are a task planner. Return JSON only: {\"steps\":[{\"ability\":\"name\",\"args\":{}}]}. Use only the listed abilities. Keep it short and never invent abilities."},
-            {"role": "user", "content": f"Abilities: {json.dumps(allowed)}\nTask: {instruction}"},
-        ],
-    }
-    headers = {"Content-Type": "application/json"}
-    key = os.getenv("LOCAL_LLM_API_KEY", "").strip()
-    if key:
-        headers["Authorization"] = "Bearer " + key
-    req = Request(base + "/chat/completions", data=json.dumps(prompt).encode(), headers=headers, method="POST")
-    with urlopen(req, timeout=90) as response:
-        data = json.loads(response.read().decode())
-    return _extract_json(data["choices"][0]["message"]["content"])
-
-
-def _fallback_plan(instruction, allowed):
-    low = instruction.lower()
-    if ("github" in low or "git hub" in low) and "github_search" in allowed:
-        ability = "github_search"
-    elif "search" in low or "research" in low or "खोज" in low:
-        ability = "web_research"
-    elif "list" in low and "file" in low:
-        ability = "list_files"
-    else:
-        return {"steps": []}
-    if ability in {"web_research", "github_search"}:
-        args = {"query": instruction}
-    else:
-        args = {"path": "."}
-    return {"steps": [{"ability": ability, "args": args}]}
-
-
-async def plan_task(instruction, allowed_abilities=None):
-    allowed = [a for a in (allowed_abilities or list(ABILITIES)) if a in ABILITIES]
-    if not allowed:
-        raise ValueError("Koi valid ability select nahi hui")
-    try:
-        plan = await asyncio.to_thread(_local_plan, instruction, {a: ABILITY_DESCRIPTIONS[a] for a in allowed})
-    except Exception:
-        plan = _fallback_plan(instruction, allowed)
-    steps = plan.get("steps", []) if isinstance(plan, dict) else []
-    clean = []
-    for step in steps[:MAX_STEPS]:
-        if not isinstance(step, dict) or step.get("ability") not in allowed:
-            continue
-        clean.append({"ability": step["ability"], "args": step.get("args") if isinstance(step.get("args"), dict) else {}})
-    # Model kabhi valid JSON ke saath empty steps return kar deta hai. Clear
-    # search/file tasks ko deterministic fallback se executable banao.
-    if not clean:
-        fallback = _fallback_plan(instruction, allowed)
-        fallback_steps = fallback.get("steps", []) if isinstance(fallback, dict) else []
-        for step in fallback_steps[:MAX_STEPS]:
-            if isinstance(step, dict) and step.get("ability") in allowed:
-                clean.append({
-                    "ability": step["ability"],
-                    "args": step.get("args") if isinstance(step.get("args"), dict) else {},
-                })
-    return {"steps": clean}
-
-
-async def run_task(task_id, instruction, allowed_abilities=None):
-    TASKS[task_id]["status"] = "running"
-    TASKS[task_id]["started_at"] = timestamp()
-    try:
-        plan = await plan_task(instruction, allowed_abilities)
-        TASKS[task_id]["plan"] = plan
-        if not plan["steps"]:
-            raise ValueError("Task ke liye koi executable step nahi bana")
-        results = []
-        for step in plan["steps"]:
-            ability = step["ability"]
-            result = await ABILITIES[ability](**step["args"])
-            results.append({"ability": ability, "result": result})
-        TASKS[task_id]["result"] = results
-        TASKS[task_id]["status"] = "completed"
-    except Exception as error:
-        TASKS[task_id]["status"] = "failed"
-        TASKS[task_id]["error"] = str(error)[:500]
-    TASKS[task_id]["completed_at"] = timestamp()
-
-
-async def create_task(instruction, allowed_abilities=None):
-    task_id = str(uuid4())
-    TASKS[task_id] = {
-        "id": task_id, "instruction": instruction, "status": "queued",
-        "created_at": timestamp(), "started_at": None, "completed_at": None,
-        "plan": None, "result": None, "error": None,
-        "allowed_abilities": [a for a in (allowed_abilities or list(ABILITIES)) if a in ABILITIES],
-    }
-    asyncio.create_task(run_task(task_id, instruction, allowed_abilities))
-    return TASKS[task_id]
-
-
-def get_task(task_id):
-    return TASKS.get(task_id)
+def _do_general(job, task, brain):
+    step = _step(job, "Soch raha hoon…")
+    intent = search_intent(task)
+    sources = []
+    if intent["needs_search"]:
+        _finish(step)
+        step = _step(job, "Web pe search kar raha hoon…")
+        try:
+            from web_search import web_search
+            sources = web_search(clean_search_query(task),
+                                 max_results=6, intent=intent)
+        except Exception:
+            sources = []
+        _finish(step, "done", f"{len(sources)} sources mile" if sources else "Sources nahi mile")
+        step = _step(job, "Jawab bana raha hoon…")
+    src_text = ""
+    if sources:
+        src_text = "\n\nWeb sources:\n" + "\n".join(
+            f"- {s.get('title', '')} ({s.get('source', '')}): {s.get('snippet', '')}"
+            for s in sources[:5])
+    text, used = _brain_text(
+        brain,
+        f"Task: {task}{src_text}\n\nPoora jawab do, usi bhasha me jis me "
+        "task hai (Hindi/Hinglish/English). Sources hon to unhi par based "
+        "raho, facts invent mat karo.",
+        max_tokens=1600)
+    _finish(step)
+    if not text and sources:
+        lines = [f"• {s.get('title', '')} ({s.get('source', '')})\n"
+                 f"  {(s.get('snippet') or '')[:280]}" for s in sources[:4]]
+        text = "Web sources se ye mila:\n\n" + "\n\n".join(lines)
+    if not text:
+        raise ValueError("Brain abhi jawab nahi de pa raha — dobara try karo.")
+    return {"kind": "general", "answer": text, "sources": sources,
+            "model_used": used}

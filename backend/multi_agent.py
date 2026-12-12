@@ -21,6 +21,7 @@ Job pattern isliye hai kyunki multi-agent run minutes le sakta hai
 (video to pakka) — HTTP request timeout se bachne ke liye frontend
 job ko poll karta hai, aur har agent ka step live dikhta hai.
 """
+import hashlib
 import json
 import os
 import re
@@ -91,6 +92,47 @@ def _clean(text: str) -> str:
     return text.strip()
 
 
+
+# Model list / provider health cache — har request pe sleeping FreeLLMAPI
+# server ko jagana slow tha (picker/run hang hota tha). 2 minute cache:
+# key ka sirf hash rakha jata hai, key khud kabhi nahi.
+_LIST_CACHE = {}
+_LIST_CACHE_LOCK = threading.Lock()
+_LIST_CACHE_TTL = 120
+
+
+def _key_hash(key: str) -> str:
+    return hashlib.sha256((key or "").encode()).hexdigest()[:16]
+
+
+def _cache_get(bucket: str, key: str):
+    with _LIST_CACHE_LOCK:
+        hit = _LIST_CACHE.get((bucket, _key_hash(key)))
+        if hit and time.time() - hit[0] < _LIST_CACHE_TTL:
+            return hit[1]
+    return None
+
+
+def _cache_put(bucket: str, key: str, value):
+    with _LIST_CACHE_LOCK:
+        if len(_LIST_CACHE) > 64:
+            _LIST_CACHE.clear()
+        _LIST_CACHE[(bucket, _key_hash(key))] = (time.time(), value)
+
+
+def _is_auth_error(err) -> bool:
+    """401/403 — key galat/purani. Retry se kuch nahi hoga, key badalni hai."""
+    s = str(err or "")
+    return "Key galat" in s or "401" in s or "403" in s
+
+
+def _is_sleep_error(err) -> bool:
+    """Server so raha hai / jag raha hai — thoda ruk ke retry kaam karega."""
+    s = str(err or "").lower()
+    return any(w in s for w in ("timed out", "timeout", "502", "503", "504",
+                                "connection", "temporarily", "eof occurred",
+                                "remote end closed", "name or service"))
+
 def _http_json(method: str, url: str, key: str, body=None, timeout: int = 60):
     """FreeLLMAPI ko JSON call karo -> (data_dict_or_None, error_str_or_None)."""
     headers = {
@@ -136,6 +178,9 @@ def _list_model_items(key: str, timeout: int = 30):
     items = /v1/models ke raw dicts (id, owned_by, type, ...).
     timeout: request path pe chhota (30s), background job me bada (75s) —
     sota hua FreeLLMAPI server ~50s me jaagta hai."""
+    cached = _cache_get("models", key)
+    if cached is not None:
+        return cached, None
     data, err = _http_json("GET", FREELLM_BASE + "/v1/models", key, timeout=timeout)
     if err:
         return None, err
@@ -144,10 +189,11 @@ def _list_model_items(key: str, timeout: int = 30):
         items = data.get("data") or []
     if not isinstance(items, list):
         return None, "Model list samajh nahi aayi."
+    _cache_put("models", key, items)
     return items, None
 
 
-def _list_model_items_warm(key: str):
+def _list_model_items_warm(key: str, on_status=None):
     """Model list — sote hue server ko jagakar lao (background job ke liye).
 
     Render free server pehli call pe ~50s leta hai; 30s timeout pehle hi
@@ -155,11 +201,21 @@ def _list_model_items_warm(key: str):
     Prompt Writer 'No provider key' se fail hota tha. 75s timeout + ek
     retry — server jaag jaye to list mil jati hai.
     Returns (items_or_None, error_or_None)."""
-    items, err = _list_model_items(key, timeout=75)
+    items, err = _list_model_items(key, timeout=60)
     if items is not None:
         return items, None
+    if _is_auth_error(err):
+        # Key galat/purani hai — server jagane se kuch nahi hoga,
+        # turant saaf error do (pehle ye bhi 2x75s hang karta tha).
+        return None, err
+    if on_status:
+        try:
+            on_status("Server so raha tha — jag raha hai, dobara try kar raha hoon…")
+        except Exception:
+            pass
     time.sleep(5)
-    return _list_model_items(key, timeout=75)
+    items, err = _list_model_items(key, timeout=75)
+    return items, err
 
 
 def _list_model_ids(key: str):
@@ -218,6 +274,9 @@ def _norm_platform(s) -> str:
 def _get_provider_health(key: str, timeout: int = 30):
     """GET /v1/providers -> ({norm_platform_or_name: status}, error_or_None).
     Live health — har call pe fresh, taaki recover hua model wapas aa jaye."""
+    cached = _cache_get("health", key)
+    if cached is not None:
+        return cached, None
     data, err = _http_json("GET", FREELLM_BASE + "/v1/providers", key, timeout=timeout)
     if err:
         return None, err
@@ -233,6 +292,7 @@ def _get_provider_health(key: str, timeout: int = 30):
                     health.setdefault(norm, status)
     except Exception:
         return None, "Provider health samajh nahi aayi."
+    _cache_put("health", key, health)
     return health, None
 
 
@@ -308,7 +368,7 @@ def _list_working_models(key: str, items=None, timeout: int = 30):
     total = len(items)
     health, herr = _get_provider_health(key, timeout=timeout)
     if herr:
-        if "Key galat" in herr or "401" in herr or "403" in herr:
+        if _is_auth_error(herr):
             return None, {}, herr
         # Providers endpoint nahi mila — bina filter ke list do (honest flag)
         return items, {"filtered": False, "total": total, "hidden": 0,
@@ -1122,10 +1182,24 @@ def _run_job(job, models, key, aspect_ratio, duration):
         # Warm fetch: sota hua server ~50s me jaagta hai — list na mile to
         # dead models chalakar galat 'No provider key' error dene se behtar
         # hai saaf bata do ke server se list nahi mili.
-        items, _err = _list_model_items_warm(key)
+        warm_step = _step(job, "FreeLLMAPI server ko jaga raha hai / models check kar raha hai…")
+        items, _err = _list_model_items_warm(
+            key, on_status=lambda msg: warm_step.__setitem__("note", msg))
         if items is None:
-            _set_job(job, "error", error="FreeLLMAPI server se model list nahi mili — server so raha ho sakta hai. 1 min baad dobara try karo.")
+            if _is_auth_error(_err):
+                _finish_step(warm_step, "", "failed",
+                             "Key galat/purani hai (401/403)")
+                _set_job(job, "error", error=(
+                    "FreeLLMAPI key galat hai ya purani/expire ho gayi hai — "
+                    "RAMA Settings me nayi unified key daalo, phir dobara chalao."))
+            else:
+                _finish_step(warm_step, "", "failed",
+                             "Server se model list nahi mili")
+                _set_job(job, "error", error=(
+                    "FreeLLMAPI server se model list nahi mili — free server "
+                    "so raha hoga aur jag nahi paya. 1 min baad dobara try karo."))
             return
+        _finish_step(warm_step, "", "done", "%d models mile" % len(items))
         available = [str(m.get("id", "")) for m in (items or [])]
         resolved = [_resolve_model(m, available) for m in models]
         # Health filter: jo slot working nahi hai (key nahi / paused / invalid /
@@ -1182,9 +1256,9 @@ def list_models(x_freellm_key: str = Header(default="")):
             status_code=400,
             detail="FreeLLMAPI key nahi set hai — RAMA Settings me apni unified key daalo.",
         )
-    working, info, err = _list_working_models(key)
+    working, info, err = _list_working_models(key, timeout=60)
     if err:
-        if "Key galat" in err:
+        if _is_auth_error(err):
             raise HTTPException(status_code=401, detail=err)
         raise HTTPException(status_code=502, detail="Model list nahi mili: " + err)
     models = [
@@ -1353,9 +1427,11 @@ def start_run(req: RunRequest):
         models = list(DEFAULT_MODELS)
     while len(models) < 4:
         models.append(DEFAULT_MODELS[len(models) % len(DEFAULT_MODELS)])
-    # Mange hue models me se jo abhi nahi chalte (provider key nahi hai),
-    # unhe live working models se badlo — planner pehle step pe fail na ho.
-    models = _resolve_working_models(key, models)
+    # NOTE: models yahan resolve NAHI hote — pehle ye synchronous call
+    # sleeping FreeLLMAPI server pe request ko minutes hang kar deti thi
+    # (user ko lagta tha task executor kaam hi nahi kar raha). Ab job
+    # turant banta hai; model resolve/health-check background job ke
+    # pehle step me hota hai, live step ke saath.
     aspect = req.aspect_ratio if req.aspect_ratio in ("16:9", "9:16") else "16:9"
     duration = req.duration if req.duration in ("auto", "5", "10") else "auto"
 
@@ -1378,7 +1454,7 @@ def start_run(req: RunRequest):
         target=_run_job, args=(job, models, key, aspect, duration), daemon=True
     )
     t.start()
-    return {"job_id": job_id}
+    return {"job_id": job_id, "status": "running"}
 
 
 @router.get("/job/{job_id}")

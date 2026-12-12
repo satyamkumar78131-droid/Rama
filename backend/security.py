@@ -1,8 +1,11 @@
 """Rama — security helpers.
 
-- GEMINI_API_KEY env se (backend/.env file se bhi load hoti hai)
+- API keys sirf env se (backend/.env file se bhi load hoti hain) —
+  code me kabhi hardcode nahi.
 - Input sanitize: strip + max 4000 chars
-- CORS origins (dev me sab allowed, prod me restrict karo)
+- CORS: sirf RAMA frontend (Vercel) + localhost. Env CORS_ORIGINS
+  (comma-separated) se badla ja sakta hai. Pehle "*" tha — koi bhi
+  website user ke browser se RAMA API bula sakti thi, ab nahi.
 """
 import os
 
@@ -11,8 +14,36 @@ from fastapi import HTTPException
 
 load_dotenv()
 
-# Dev ke liye sab origins allowed; PROD me yahan apne domain likho.
-CORS_ORIGINS = ["*"]
+_DEFAULT_ORIGINS = [
+    "https://rama-iota.vercel.app",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+]
+
+
+def _cors_origins():
+    env = os.getenv("CORS_ORIGINS", "").strip()
+    if env:
+        origins = [o.strip().rstrip("/") for o in env.split(",") if o.strip()]
+        if origins:
+            return origins
+    return list(_DEFAULT_ORIGINS)
+
+
+CORS_ORIGINS = _cors_origins()
+
+# Har response pe ye headers — clickjacking/MIME-sniffing se bachav,
+# aur API jawab cache me na rahe (conversations private hain).
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
 
 
 def get_api_key() -> str:
@@ -47,11 +78,11 @@ def require_key() -> str:
     return key
 
 
-def sanitize_input(text: str) -> str:
-    """User input saaf karo: strip + max 4000 chars (abuse rokne ke liye)."""
+def sanitize_input(text: str, max_chars: int = 4000) -> str:
+    """User input saaf karo: strip + max chars (abuse rokne ke liye)."""
     if not text:
         return ""
     text = str(text).strip()
-    if len(text) > 4000:
-        text = text[:4000]
+    if len(text) > max_chars:
+        text = text[:max_chars]
     return text

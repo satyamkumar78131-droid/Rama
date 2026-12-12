@@ -48,8 +48,39 @@ function splitSentences(text) {
   return chunks.length ? chunks : [String(text)]
 }
 
+/* Voice selection — More settings se user browser ki awaaz chun sakta hai.
+   Ye browser/catalog voice hai, Satya ki cloned voice NAHI hai (web app
+   me clone abhi integrated nahi hai). Choice sirf is phone me save hoti hai. */
+const VOICE_STORE = 'rama_voice_uri'
+
+export function getSelectedVoiceURI() {
+  try { return localStorage.getItem(VOICE_STORE) || '' } catch (e) { return '' }
+}
+
+export function setSelectedVoiceURI(uri) {
+  try {
+    if (uri) localStorage.setItem(VOICE_STORE, uri)
+    else localStorage.removeItem(VOICE_STORE)
+  } catch (e) { /* ignore */ }
+}
+
+/* Saari browser voices — Hindi wali pehle. */
+export function listVoices() {
+  const voices = loadVoices().length ? loadVoices() : voicesCache
+  return [...voices].sort((a, b) => {
+    const ah = a.lang && a.lang.toLowerCase().startsWith('hi') ? 0 : 1
+    const bh = b.lang && b.lang.toLowerCase().startsWith('hi') ? 0 : 1
+    return ah - bh
+  })
+}
+
 function pickVoice() {
   const voices = voicesCache.length ? voicesCache : loadVoices()
+  const chosen = getSelectedVoiceURI()
+  if (chosen) {
+    const v = voices.find((x) => x.voiceURI === chosen)
+    if (v) return v
+  }
   const hi = voices.find((v) => v.lang && v.lang.toLowerCase().startsWith('hi'))
   if (hi) return hi
   return voices.length ? voices[0] : null

@@ -5,8 +5,19 @@ import MultiAgent from './components/MultiAgent.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import VideoEditor from './components/VideoEditor.jsx'
 import LiveVoice from './components/LiveVoice.jsx'
+import Splash from './components/Splash.jsx'
+import ToolsPanel from './components/ToolsPanel.jsx'
+import SettingsSection from './components/SettingsSection.jsx'
 import TaskCenter from './components/TaskCenter.jsx'
 import { speakText, stopSpeaking } from './voice.js'
+import {
+  getFreellmKey,
+  postJson,
+  readNdjsonStream,
+  fetchWithTimeout,
+  notifyAnswerReady,
+  hinglishError,
+} from './api.js'
 
 // Vercel pe VITE_API_BASE_URL set karo (Render backend URL), local me localhost:8000
 const API = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
@@ -24,11 +35,28 @@ const TABS = [
   { id: 'tasks', icon: '⚙', label: 'Tasks' },
   { id: 'multi', icon: '🤖', label: 'Multi' },
   { id: 'video', icon: '🎬', label: 'Video' },
+  { id: 'tools', icon: '🧰', label: 'Tools' },
   { id: 'chats', icon: '📰', label: 'Chats' },
   { id: 'ideas', icon: '💡', label: 'Ideas' },
   { id: 'memory', icon: '☑', label: 'Memory' },
   { id: 'more', icon: '▦', label: 'More' },
 ]
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+/* Final event ki activity list ko ek hi shape me lao ({stage,label,detail}) */
+function normalizeActivity(raw, fallbackEvents) {
+  if (Array.isArray(raw) && raw.length) {
+    return raw.map((ev) =>
+      typeof ev === 'string'
+        ? { stage: '', label: ev, detail: '' }
+        : { stage: ev.stage || '', label: ev.label || ev.stage || '', detail: ev.detail || '' }
+    )
+  }
+  return fallbackEvents || []
+}
 
 function loadStored(key) {
   try { return localStorage.getItem(key) === '1' } catch (e) { return false }
@@ -48,8 +76,9 @@ export default function App() {
   const [mode, setMode] = useState('fast') // fast | deep
   const [tab, setTab] = useState('chat') // chat | video | chats | ideas | memory | more
   const [drawerOpen, setDrawerOpen] = useState(false)
-  const [splash, setSplash] = useState(true) // SAIME-style startup animation, "RAMA" text
-  const [splashLeaving, setSplashLeaving] = useState(false)
+  const [splash, setSplash] = useState(true) // galactic startup animation, "RAMA"
+  const [activity, setActivity] = useState(null) // live AI activity (stages + streaming)
+  const [serverState, setServerState] = useState('checking') // checking | waking | online | offline
   const [liveOpen, setLiveOpen] = useState(false) // 🎙️ Live Baat full-screen view
   const [voiceOn, setVoiceOn] = useState(() => {
     // Pehli baar ON hi rahe — satya chahta hai har jawab bol kar sunaya jaye.
@@ -76,6 +105,8 @@ export default function App() {
   const wakeLockRef = useRef(null)
   const wakeOnRef = useRef(wakeOn)
   const spokenIdxRef = useRef(-1)
+  const sendingRef = useRef(false) // ek samay par ek hi jawab — duplicate nahi
+  const lastPingRef = useRef(0)
 
   useEffect(() => { wakeOnRef.current = wakeOn }, [wakeOn])
 
@@ -92,40 +123,31 @@ export default function App() {
     }
   }
 
-  useEffect(() => { loadSidebar() }, [])
-
-  /* ---------- Startup splash: dot rolls, "RAMA" letters ek-ek karke ---------- */
-  function playSplashChime() {
-    try {
-      const AC = window.AudioContext || window.webkitAudioContext
-      if (!AC) return
-      const ctx = new AC()
-      if (ctx.state === 'suspended') ctx.resume().catch(() => {})
-      ;[523.25, 659.25, 783.99].forEach((f, i) => {
-        const o = ctx.createOscillator()
-        const g = ctx.createGain()
-        o.type = 'sine'
-        o.frequency.value = f
-        const t = ctx.currentTime + 0.9 + i * 0.12
-        g.gain.setValueAtTime(0.0001, t)
-        g.gain.exponentialRampToValueAtTime(0.1, t + 0.02)
-        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.35)
-        o.connect(g)
-        g.connect(ctx.destination)
-        o.start(t)
-        o.stop(t + 0.4)
-      })
-      setTimeout(() => { try { ctx.close() } catch (e) {} }, 1800)
-    } catch (e) {
-      /* sound na baje to chup-chaap rehne do */
+  /* ---------- Backend warmup: app khulte hi server jagao ----------
+     Render free server so jata hai; pehle message par jaghne ka wait na
+     lage isliye /health (na mile to /warmup) ping karte hain. Upar chhota
+     status pill dikhta hai — jag raha hai / online / band. */
+  async function wakeServer() {
+    lastPingRef.current = Date.now()
+    setServerState((s) => (s === 'online' ? s : 'waking'))
+    let res = await fetchWithTimeout(`${API}/health`, {}, 60000).catch(() => null)
+    if (!res || !res.ok) {
+      res = await fetchWithTimeout(`${API}/warmup`, {}, 30000).catch(() => null)
     }
+    setServerState(res && res.ok ? 'online' : 'offline')
   }
 
   useEffect(() => {
-    playSplashChime()
-    const t1 = setTimeout(() => setSplashLeaving(true), 2300)
-    const t2 = setTimeout(() => setSplash(false), 2600)
-    return () => { clearTimeout(t1); clearTimeout(t2) }
+    wakeServer()
+    loadSidebar()
+    // Tab wapas khule aur 5 minute se ping nahi hua to server phir jagao
+    function onVis() {
+      if (document.visibilityState === 'visible' && Date.now() - lastPingRef.current > 5 * 60 * 1000) {
+        wakeServer()
+      }
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -202,8 +224,7 @@ export default function App() {
     setModelsLoading(true)
     setModelsError('')
     try {
-      let key = ''
-      try { key = localStorage.getItem('rama_freellm_key') || '' } catch (e) {}
+      const key = getFreellmKey()
       setHasFreellmKey(!!key)
       const headers = {}
       if (key) headers['X-Freellm-Key'] = key
@@ -250,8 +271,15 @@ export default function App() {
 
   /* modeOverride: Live Baat hamesha 'fast' bhejta hai (tez jawab ke liye).
      Jawab ka text return karta hai (string) taaki Live use bol sake;
-     fail hone par null — Live phir "dobara sun raha hoon" bolta hai. */
+     fail hone par null — Live phir "dobara sun raha hoon" bolta hai.
+
+     Pehle POST /chat/stream (NDJSON): activity events se live stages,
+     delta se streaming text, final se poora jawab. Stream fail ho jaye
+     (endpoint abhi live nahi / network) to POST /chat fallback — par
+     agar streaming text aa chuka hai to dobara nahi bhejte, warna jawab
+     duplicate ho jayega; adhoora jawab note ke saath dikha dete hain. */
   async function sendMessage(text, modeOverride) {
+    // /task <instruction> — Tasks tab khol kar instruction prefill karo
     const taskCommand = String(text || '').match(/^\s*\/task\s+([\s\S]+)/i)
     if (taskCommand) {
       stopSpeaking()
@@ -259,66 +287,114 @@ export default function App() {
       setTab('tasks')
       return taskCommand[1].trim()
     }
+    if (sendingRef.current) return null // ek jawab chal raha hai — duplicate nahi
+    sendingRef.current = true
     // Naya message bhejte hi bolna band karo
     stopSpeaking()
-    const userMsg = { role: 'user', content: text }
-    setMessages((prev) => [...prev, userMsg])
+    setMessages((prev) => [...prev, { role: 'user', content: text }])
     setTyping(true)
-    try {
-      // Render free tier kabhi-kabhi ek request drop kar deta hai — ek baar 2s ruk ke dobara try karo
-      let res, data
-      let freellmKey = ''
-      try { freellmKey = localStorage.getItem('rama_freellm_key') || '' } catch (e) {}
-      const chatHeaders = { 'Content-Type': 'application/json' }
-      if (freellmKey) chatHeaders['X-Freellm-Key'] = freellmKey
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          res = await fetch(`${API}/chat`, {
-            method: 'POST',
-            headers: chatHeaders,
-            body: JSON.stringify({ message: text, conversation_id: conversationId, mode: modeOverride || mode, model: chatModel }),
-          })
-          data = await res.json()
-          break
-        } catch (e) {
-          if (attempt === 0) await new Promise((r) => setTimeout(r, 2000))
-          else throw e
-        }
-      }
-      if (res.ok) {
-        setMessages((prev) => [
-          ...prev,
-          { role: 'assistant', content: data.answer, sources: data.sources || [], model_used: data.model_used || null, brain: data.brain || null },
-        ])
-        if (data.conversation_id) setConversationId(data.conversation_id)
-        loadSidebar()
-        return data.answer
-      } else {
-        setMessages((prev) => [
-          ...prev,
-          { role: 'assistant', content: 'Error: ' + (data.detail || 'kuch galat hua') },
-        ])
-        return null
-      }
-    } catch (e) {
+    const startedAt = Date.now()
+    let events = []
+    let streaming = ''
+    setActivity({ startedAt, events, streaming })
+    const body = {
+      message: text,
+      conversation_id: conversationId,
+      mode: modeOverride || mode,
+      model: chatModel,
+    }
+
+    function finishWith(data) {
+      const answer = data.answer && String(data.answer).trim() ? data.answer : streaming
       setMessages((prev) => [
         ...prev,
         {
           role: 'assistant',
-          content: 'Backend se connect nahi ho pa raha. Backend ek second ke liye band ho gaya tha — wahi message dobara bhejo, ab chal raha hoga.',
+          content: answer,
+          sources: data.sources || [],
+          model_used: data.model_used || null,
+          brain: data.brain || null,
+          activity: normalizeActivity(data.activity, events),
         },
+      ])
+      if (data.conversation_id) setConversationId(data.conversation_id)
+      setServerState('online')
+      loadSidebar()
+      notifyAnswerReady(answer)
+      return answer
+    }
+
+    const partialAnswer = () =>
+      finishWith({
+        answer: streaming + '\n\n_(connection beech me tut gaya — jawab adhoora ho sakta hai, dobara poochh sakte ho)_',
+      })
+
+    try {
+      /* 1) Streaming try karo */
+      try {
+        const { sawFinal, final } = await readNdjsonStream(`${API}/chat/stream`, body, (ev) => {
+          if (ev.type === 'activity') {
+            events = [...events, { stage: ev.stage || '', label: ev.label || '', detail: ev.detail || '' }]
+            setActivity({ startedAt, events, streaming })
+          } else if (ev.type === 'delta' && ev.text) {
+            streaming += ev.text
+            setActivity({ startedAt, events, streaming })
+          }
+        })
+        if (sawFinal && final) return finishWith(final)
+        if (streaming) return partialAnswer()
+        // Stream khali band ho gaya — neeche /chat fallback
+      } catch (streamErr) {
+        if (streaming) return partialAnswer()
+        // Endpoint nahi / network fail — /chat fallback
+      }
+
+      /* 2) Fallback: POST /chat — Render kabhi request drop kar deta hai,
+         isliye network error / 502-504 par ek baar 2s ruk ke dobara. */
+      let lastErr = null
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const { ok, status, data } = await postJson(`${API}/chat`, body, 120000)
+          if (ok) return finishWith(data)
+          if ([502, 503, 504].includes(status) && attempt === 0) {
+            await sleep(2000)
+            continue
+          }
+          setMessages((prev) => [
+            ...prev,
+            { role: 'assistant', content: 'Error: ' + hinglishError(null, status, data.detail) },
+          ])
+          return null
+        } catch (e) {
+          lastErr = e
+          if (attempt === 0) await sleep(2000)
+        }
+      }
+      setServerState('offline')
+      setMessages((prev) => [
+        ...prev,
+        { role: 'assistant', content: hinglishError(lastErr) },
       ])
       return null
     } finally {
+      sendingRef.current = false
       setTyping(false)
+      setActivity(null)
     }
+  }
+
+  /* Tools se seedha chat me bhejo */
+  function sendToChat(text) {
+    setTab('chat')
+    sendMessage(text)
   }
 
   /* ---------- Pic / file upload: POST {API}/upload, field "file" ----------
      Backend contract: {filename, chars, description?}
      description sirf images ke liye hoti hai (photo ka Gemini description). */
   async function handleFile(file) {
-    if (!file) return
+    if (!file || sendingRef.current) return
+    sendingRef.current = true
     const isImage = (file.type || '').startsWith('image/')
     let imageDataUrl = null
     if (isImage) {
@@ -334,6 +410,13 @@ export default function App() {
       { role: 'user', content: isImage ? '' : `📄 ${file.name}`, image: imageDataUrl },
     ])
     setTab('chat')
+    setTyping(true)
+    setActivity({
+      startedAt: Date.now(),
+      events: [],
+      streaming: '',
+      localLabel: isImage ? 'Photo upload ho rahi hai…' : 'File upload ho rahi hai…',
+    })
     try {
       const form = new FormData()
       form.append('file', file)
@@ -360,6 +443,10 @@ export default function App() {
         ...prev,
         { role: 'assistant', content: 'Upload nahi ho paya — dobara try karo.' },
       ])
+    } finally {
+      sendingRef.current = false
+      setTyping(false)
+      setActivity(null)
     }
   }
 
@@ -397,23 +484,27 @@ export default function App() {
 
   return (
     <div className="app">
-      {splash && (
-        <div className={`splash ${splashLeaving ? 'leaving' : ''}`} onClick={() => setSplash(false)}>
-          <div className="splash-top-dots"><span /><span /><span /></div>
-          <div className="splash-word">
-            <span className="splash-dot" />
-            <span className="splash-letter" style={{ animationDelay: '0.35s' }}>R</span>
-            <span className="splash-letter" style={{ animationDelay: '0.55s' }}>A</span>
-            <span className="splash-letter" style={{ animationDelay: '0.75s' }}>M</span>
-            <span className="splash-letter" style={{ animationDelay: '0.95s' }}>A</span>
-          </div>
-          <div className="splash-sub">Satya ka AI assistant</div>
-        </div>
-      )}
+      {splash && <Splash onDone={() => setSplash(false)} />}
       <header className="top-bar">
         <button className="hamburger" onClick={() => setDrawerOpen(true)} aria-label="Menu">
           ☰
           {hasHistory && <span className="ham-dot" />}
+        </button>
+        <button
+          type="button"
+          className={`server-pill ${serverState}`}
+          onClick={wakeServer}
+          title="Server status — tap karke jagao"
+          aria-label={`Server ${serverState}`}
+        >
+          <span className="server-dot" aria-hidden="true" />
+          <span className="server-pill-text">
+            {serverState === 'online'
+              ? 'Online'
+              : serverState === 'offline'
+                ? 'Server band — jagao'
+                : 'Server jag raha hai…'}
+          </span>
         </button>
         {tab === 'chat' && (
           <button type="button" className="model-pill" onClick={openModels} aria-label="Model chunno">
@@ -425,17 +516,21 @@ export default function App() {
 
       <main className="chat">
         {tab === 'chat' && (
-          <>
-            <MessageList messages={messages} typing={typing} />
+          <div className={`chat-frame ${typing ? 'working' : ''}`}>
+            <MessageList messages={messages} typing={typing} activity={activity} serverState={serverState} />
             <button type="button" className="live-open-btn" onClick={() => setLiveOpen(true)}>
               🎙️ Live Baat
             </button>
             <ChatInput onSend={sendMessage} sending={typing} onFile={handleFile} />
-          </>
+          </div>
         )}
 
         {tab === 'tasks' && (
           <TaskCenter api={API} prefill={taskPrefill} />
+        )}
+
+        {tab === 'tools' && (
+          <ToolsPanel api={API} onSendToChat={sendToChat} />
         )}
 
         {tab === 'multi' && (
@@ -531,6 +626,14 @@ export default function App() {
               </button>
             </div>
             {!wakeSupported && <p className="muted">Is browser me screen-on lock nahi hai</p>}
+            <SettingsSection
+              serverState={serverState}
+              onWakeServer={wakeServer}
+              onKeyChanged={() => {
+                setHasFreellmKey(!!getFreellmKey())
+                setModelsLoaded(false)
+              }}
+            />
             <p className="about">RAMA — Satya ka AI assistant. Brain: Qwen + Gemini.</p>
           </div>
         )}
@@ -592,7 +695,7 @@ export default function App() {
               {modelsLoading && <p className="muted sheet-status">Models load ho rahe hain…</p>}
               {!modelsLoading && modelsError && <p className="muted sheet-status">{modelsError}</p>}
               {!modelsLoading && !modelsError && chatModels.length === 0 && (
-                <p className="muted sheet-status">Koi model nahi mila — FreeLLMAPI key Settings me daalo.</p>
+                <p className="muted sheet-status">Koi model nahi mila — FreeLLMAPI key More tab me daalo.</p>
               )}
               {chatModels.map((m) => (
                 <button
@@ -614,7 +717,7 @@ export default function App() {
               ))}
             </div>
             {!hasFreellmKey && (
-              <p className="muted sheet-note">FreeLLMAPI key Settings me daalo taaki uske saare models dikhein — Qwen aur Gemini direct key se chalte hain.</p>
+              <p className="muted sheet-note">FreeLLMAPI key More tab me daalo taaki uske saare models dikhein — Qwen aur Gemini direct key se chalte hain.</p>
             )}
           </div>
         </div>

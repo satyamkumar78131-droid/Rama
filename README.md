@@ -132,3 +132,17 @@ Google Custom Search JSON API ke `GOOGLE_SEARCH_API_KEY` aur
 unhe configure karne ki zaroorat nahi hai. Gemini grounding available na ho to
 Rama DuckDuckGo/Wikipedia fallback use karega, aur providers result na dein to
 Google search link return karega.
+
+## 12 Dec 2026 upgrade
+
+- Live activity streaming (`POST /chat/stream`), glowing chat border and
+  galactic RAMA startup animation.
+- Web search with parallel free providers and sources; Gemini Google Search
+  grounding is tried first for fresh questions when available.
+- Tools tab: Task Executor (`/tasks/execute`), Research, Read URL,
+  Security Check, Design Helper, Connectors, Capabilities, FAQ, APK
+  guidance, GIF viewer, GLB info and barcode/QR where supported.
+- The 11 Dec Tasks tab (`/abilities`, `POST /tasks`) is preserved.
+- Details: `UPGRADE_2026-12-12.md`, requirements:
+  `RAMA_REQUIREMENTS_2026-12-12.md`.
+

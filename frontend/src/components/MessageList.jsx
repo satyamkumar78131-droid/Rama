@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { speakText, stopSpeaking } from '../voice.js'
+import ActivityPanel from './ActivityPanel.jsx'
 
 /* RAMA ke jawab me **bold** / *italic* / list aate hain — plain text me
    ** dikhta tha. Pehle HTML escape karo (safe), phir markdown ko HTML banao. */
@@ -98,12 +99,13 @@ function Actions({ text }) {
 
   return (
     <div className="actions">
-      <button type="button" onClick={speak} title="Sunao">{speaking ? '🔇' : '🔊'}</button>
-      <button type="button" onClick={copy} title="Copy karo">{copied ? '✅' : '📋'}</button>
+      <button type="button" onClick={speak} title="Sunao" aria-label="Jawab sunao">{speaking ? '🔇' : '🔊'}</button>
+      <button type="button" onClick={copy} title="Copy karo" aria-label="Jawab copy karo">{copied ? '✅' : '📋'}</button>
       <button
         type="button"
         onClick={() => setLiked(!liked)}
         title="Achha laga"
+        aria-label="Achha laga"
         className={liked ? 'liked' : ''}
       >
         👍
@@ -112,14 +114,15 @@ function Actions({ text }) {
   )
 }
 
-export default function MessageList({ messages, typing }) {
+export default function MessageList({ messages, typing, activity, serverState }) {
   const bottomRef = useRef(null)
+  const streaming = activity && activity.streaming ? activity.streaming : ''
 
-  /* Naya message ya typing aate hi neeche scroll karo —
+  /* Naya message, streaming text ya activity aate hi neeche scroll karo —
      warna bheja hua message neeche chhup jata hai */
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [messages, typing])
+  }, [messages, typing, streaming, activity && activity.events && activity.events.length])
 
   return (
     <div className="messages">
@@ -155,19 +158,45 @@ export default function MessageList({ messages, typing }) {
               <div className="sources">
                 {m.sources.map((s, j) => (
                   <div key={j} className="source-line">
-                    🔍 Source: <a href={s.url} target="_blank" rel="noreferrer">{s.source || s.title}</a>
+                    🔍 Source:{' '}
+                    {s.url ? (
+                      <a href={s.url} target="_blank" rel="noreferrer">{s.source || s.title || s.url}</a>
+                    ) : (
+                      <span>{s.source || s.title || ''}</span>
+                    )}
                   </div>
                 ))}
               </div>
             )}
+            {m.role === 'assistant' && m.activity && m.activity.length > 0 && (
+              <details className="activity-summary">
+                <summary>🛰️ RAMA ne jawab kaise banaya</summary>
+                {m.activity.map((ev, j) => (
+                  <div key={j} className="activity-log-line">
+                    ✓ {ev.label || ev.stage}{ev.detail ? ` — ${ev.detail}` : ''}
+                  </div>
+                ))}
+              </details>
+            )}
           </div>
         </div>
       ))}
-      {typing && (
+      {streaming && (
+        <div className="msg-row left">
+          <div className="bubble ai streaming-bubble">
+            <div className="responding">RAMA Responding</div>
+            <div className="bubble-text" dangerouslySetInnerHTML={{ __html: mdToHtml(streaming) }} />
+            <span className="stream-cursor" aria-hidden="true" />
+          </div>
+        </div>
+      )}
+      {typing && activity ? (
+        <ActivityPanel activity={activity} serverState={serverState} />
+      ) : typing ? (
         <div className="msg-row left">
           <div className="bubble ai typing">Rama likh raha hai...</div>
         </div>
-      )}
+      ) : null}
       <div ref={bottomRef} />
     </div>
   )
