@@ -40,8 +40,8 @@ BROWSER_UA = (
 # Wikipedia 429 deta hai, isliye API calls pe ye wala.
 API_UA = "RAMA/1.0 (personal AI assistant; free web search)"
 
-PROVIDER_TIMEOUT = 5       # ek provider ke liye max wait (seconds)
-OVERALL_DEADLINE = 7       # poori search ki deadline — iske baad jo mila wahi
+PROVIDER_TIMEOUT = 4       # ek provider ke liye max wait (seconds)
+OVERALL_DEADLINE = 6       # poori search ki deadline — iske baad jo mila wahi
 CACHE_TTL = 300            # 5 minute cache
 CACHE_MAX = 128
 
@@ -114,7 +114,7 @@ _FRESH_WORDS = {
     "aaj", "kal", "abhi", "latest", "news", "khabar", "mausam", "weather",
     "price", "rate", "kimat", "bhav", "score", "result", "parinam",
     "today", "current", "live", "abhi ka", "is samay", "2025", "2026",
-    "recent", "recently", "new", "naya", "nayi",
+    "recent", "recently", "naya", "nayi",
 }
 _FACTUAL_RE = re.compile(
     r"\b(kya hai|what is|who is|kaun hai|capital|rajdhani|population|aabadi|"
@@ -553,8 +553,7 @@ def research_search(query: str, max_sources: int = 12) -> list:
     intent = search_intent(query)
     # News sirf tab jab sawal news/fresh ho — warna factual research me
     # random news results bhar jate the. GitHub/HN research me hamesha.
-    intent = dict(intent, code=True,
-                  news=bool(intent.get("news") or intent.get("fresh")))
+    intent = dict(intent, code=True, news=bool(intent.get("news")))
     return web_search(query, max_results=max_sources, intent=intent)
 
 
