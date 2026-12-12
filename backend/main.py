@@ -49,7 +49,7 @@ from database import Conversation, Message, Memory, get_db, init_db
 from file_reader import extract_text_from_upload
 from memory import handle_memory_command, save_memory
 from multi_agent import router as multi_agent_router
-from security import CORS_ORIGINS, SECURITY_HEADERS, sanitize_input
+from security import CORS_ORIGINS, SECURITY_HEADERS, get_freellm_key, sanitize_input
 from security_analyze import analyze_text
 from url_reader import UrlReadError, read_url
 from web_search import cache_stats as search_cache_stats
@@ -241,7 +241,7 @@ def _do_chat(req: ChatRequest, db: Session, freellm_key: str,
 @app.post("/chat")
 def chat(req: ChatRequest, db: Session = Depends(get_db),
          x_freellm_key: str = Header(default="")):
-    return _do_chat(req, db, x_freellm_key)
+    return _do_chat(req, db, get_freellm_key(x_freellm_key))
 
 
 @app.post("/chat/stream")
@@ -272,7 +272,7 @@ def chat_stream(req: ChatRequest, x_freellm_key: str = Header(default="")):
         from database import SessionLocal
         db = SessionLocal()
         try:
-            result = _do_chat(req, db, x_freellm_key,
+            result = _do_chat(req, db, get_freellm_key(x_freellm_key),
                               on_activity=on_activity, on_delta=on_delta)
             events.put({"type": "final", **result})
         except HTTPException as e:

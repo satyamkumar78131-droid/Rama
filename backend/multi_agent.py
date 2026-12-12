@@ -38,7 +38,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import List, Optional
 
-from security import get_api_key, get_groq_token
+from security import get_api_key, get_freellm_key, get_groq_token
 
 router = APIRouter(prefix="/multi-agent", tags=["multi-agent"])
 
@@ -1250,11 +1250,11 @@ def list_models(x_freellm_key: str = Header(default="")):
     enabled+healthy key nahi hai (key nahi / paused / invalid / retired),
     wo list me aate hi nahi. Key add ho ya pause khatm ho to agle live
     check me model wapas aa jata hai. Key header me aati hai, kahin save nahi hoti."""
-    key = (x_freellm_key or "").strip()
+    key = get_freellm_key(x_freellm_key)
     if not key:
         raise HTTPException(
             status_code=400,
-            detail="FreeLLMAPI key nahi set hai — RAMA Settings me apni unified key daalo.",
+            detail="FreeLLMAPI key nahi set hai — RAMA Settings me unified key daalo, ya server env FREELLMAPI_UNIFIED_KEY set karo.",
         )
     working, info, err = _list_working_models(key, timeout=60)
     if err:
@@ -1340,7 +1340,7 @@ def list_chat_models(x_freellm_key: str = Header(default="")):
     Key optional hai — na ho to sirf direct routes (server env keys) milte hain;
     key bhi na ho aur koi direct route bhi na chale to list khaali hoti hai
     (frontend key ka note dikhata hai)."""
-    key = (x_freellm_key or "").strip()
+    key = get_freellm_key(x_freellm_key)
     models = []
     seen = set()
 
@@ -1416,11 +1416,11 @@ def start_run(req: RunRequest):
         raise HTTPException(status_code=400, detail="Task khali hai — pehle likho kya karwana hai.")
     if len(task) > 2000:
         task = task[:2000]
-    key = (req.key or "").strip()
+    key = get_freellm_key(req.key or "")
     if not key:
         raise HTTPException(
             status_code=400,
-            detail="FreeLLMAPI key nahi set hai — RAMA Settings me apni unified key daalo.",
+            detail="FreeLLMAPI key nahi set hai — RAMA Settings me unified key daalo, ya server env FREELLMAPI_UNIFIED_KEY set karo.",
         )
     models = [str(m).strip() for m in (req.models or []) if str(m).strip()][:4]
     if not models:

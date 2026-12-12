@@ -95,7 +95,8 @@ export default function SettingsSection({ serverState, onWakeServer, onKeyChange
           Key sirf is phone ke browser me rehti hai — server par save nahi hoti,
           kisi ke saath share nahi hoti. Agar model error / 401 aaye to purani
           key expire ho gayi hogi — FreeLLMAPI dashboard se nayi key bana ke
-          yahan daal do.
+          yahan daal do. Agar server par FREELLMAPI_UNIFIED_KEY set hai to
+          yahan key daalna optional hai (yahan wali key pehle chalegi).
         </p>
         <div className="ma-keyrow">
           <input

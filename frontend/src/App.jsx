@@ -147,7 +147,20 @@ export default function App() {
       }
     }
     document.addEventListener('visibilitychange', onVis)
-    return () => document.removeEventListener('visibilitychange', onVis)
+    // App khula rahe to har 4 minute me halka ping — free server sone
+    // se pehle jaagta rahe, jawab ultra-fast mile (cold start kam).
+    const keepAlive = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        lastPingRef.current = Date.now()
+        fetchWithTimeout(`${API}/health`, {}, 20000)
+          .then((res) => setServerState(res && res.ok ? 'online' : 'offline'))
+          .catch(() => {})
+      }
+    }, 4 * 60 * 1000)
+    return () => {
+      document.removeEventListener('visibilitychange', onVis)
+      clearInterval(keepAlive)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 

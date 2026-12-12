@@ -5,7 +5,7 @@ Jo sach me chalta hai wahi "available" hai. Jo setup maangta hai wo
 "not_available" — wajah ke saath. Koi fake "connected" state nahi.
 """
 
-from security import get_api_key, get_groq_token
+from security import get_api_key, get_freellm_key, get_groq_token
 
 
 def _feature(fid, name, status, detail, endpoint=None):
@@ -18,6 +18,7 @@ def _feature(fid, name, status, detail, endpoint=None):
 def capabilities() -> dict:
     qwen = bool(get_groq_token())
     gemini = bool(get_api_key())
+    freellm_env = bool(get_freellm_key())
     brain_status = "available" if (qwen or gemini) else "setup_required"
     brain_detail = (
         "Qwen (Groq) pehle, Gemini fallback — dono server keys se."
@@ -61,9 +62,16 @@ def capabilities() -> dict:
                  "ke saath. Multi-agent code mode bhi hai (Planner → Coder "
                  "→ Reviewer → Tester).",
                  "POST /chat, POST /multi-agent/run (mode=code)"),
-        _feature("multi_agent", "Multi-Agent (4 models)", "setup_required",
-                 "FreeLLMAPI unified key chahiye (RAMA Settings me daalo). "
-                 "Judge best jawab chunta hai; group discussion mode bhi hai.",
+        _feature("multi_agent", "Multi-Agent (4 models)",
+                 "available" if freellm_env else "setup_required",
+                 "Server env FREELLMAPI_UNIFIED_KEY set hai — phone me key "
+                 "daalna optional hai. Judge best jawab chunta hai; group "
+                 "discussion mode bhi hai."
+                 if freellm_env else
+                 "FreeLLMAPI unified key chahiye — RAMA Settings me daalo, "
+                 "ya server env FREELLMAPI_UNIFIED_KEY ek baar set karo "
+                 "(phir phone entry optional). Judge best jawab chunta hai; "
+                 "group discussion mode bhi hai.",
                  "POST /multi-agent/run"),
         _feature("models_picker", "Models Picker", "available",
                  "Live model list — jo model sach me chalta hai wahi dikhta "
@@ -84,10 +92,11 @@ def capabilities() -> dict:
                  if gemini else
                  "Photo describe karne ke liye Gemini key chahiye.",
                  "POST /upload"),
-        _feature("image_generation", "Image Generation", "setup_required",
-                 "Backend me direct image generation route nahi hai. "
-                 "Multi-agent hub (FreeLLMAPI key) se jo free image model "
-                 "available ho, wahi chal sakta hai — guarantee nahi."),
+        _feature("image_generation", "Image Generation", "available",
+                 "Video tab me prompt se AI photo banta hai (free "
+                 "Pollinations route) aur usi se motion clip bhi. Backend "
+                 "direct image route nahi hai; multi-agent hub se free "
+                 "image model mile to wo bhi chal sakta hai."),
         _feature("video_generation", "Video Generation", "setup_required",
                  "Multi-agent video mode: CogVideoX Flash (FreeLLMAPI key "
                  "chahiye), chhoti clip (5-10 sec). 60 minute / 60 FPS / "
@@ -124,8 +133,10 @@ def capabilities() -> dict:
                  "Backend me voice clone nahi hai. Jawab phone ki normal "
                  "voice se suna ja sakta hai."),
         _feature("barcode", "Barcode/QR padhna", "limited",
-                 "Backend barcode nahi padhta — phone camera se scan karke "
-                 "text/number yahan paste karo, RAMA samjha dega."),
+                 "Tools tab me camera/photo se barcode/QR padhta hai jahan "
+                 "browser BarcodeDetector support karta hai (Chrome). "
+                 "Support na ho to wahi saaf likha aata hai; text paste "
+                 "karke bhi RAMA se samjha sakte ho."),
     ]
     return {
         "app": "RAMA",

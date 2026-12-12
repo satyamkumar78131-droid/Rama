@@ -48,7 +48,11 @@ def _safe_path(relative: str) -> Path:
 
 
 async def web_research(query):
-    grounded = await asyncio.to_thread(gemini_grounded_search, query)
+    try:
+        grounded = await asyncio.wait_for(
+            asyncio.to_thread(gemini_grounded_search, query), timeout=8)
+    except Exception:
+        grounded = None
     if grounded:
         return {
             "answer": grounded.get("answer", ""),
@@ -262,7 +266,11 @@ def _fallback_plan(instruction, allowed):
     else:
         return {"steps": []}
     if ability in {"web_research", "github_search"}:
-        args = {"query": instruction}
+        # "github search fastapi" -> query sirf "fastapi" (relevant results)
+        import re as _re
+        q = _re.sub(r"^\s*(github\s*search|web\s*research|search|research|khojo?)\b[:\s-]*",
+                    "", instruction, flags=_re.I).strip() or instruction
+        args = {"query": q}
     else:
         args = {"path": "."}
     return {"steps": [{"ability": ability, "args": args}]}

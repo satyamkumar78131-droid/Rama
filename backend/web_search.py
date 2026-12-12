@@ -486,8 +486,15 @@ def _rank(results, query: str, intent: dict):
                 score += 3
         if r.get("snippet"):
             score += 1
-        scored.append((score, r))
+        overlap = sum(1 for w in q_words if w in hay)
+        scored.append((score, overlap, r))
+    # Relevant results kaafi hon to bilkul irrelevant (zero query-word
+    # overlap) hata do — news feed ke random results upar aa jate the.
+    relevant = [x for x in scored if x[1] > 0]
+    if len(relevant) >= 3:
+        scored = relevant
     scored.sort(key=lambda x: -x[0])
+    scored = [(score, r) for score, _overlap, r in scored]
     out = []
     for _score, r in scored:
         r = dict(r)
@@ -544,7 +551,10 @@ def research_search(query: str, max_sources: int = 12) -> list:
     """Research mode — zyada sources, web + GitHub + Wikipedia + news sab.
     (200 sources ka daava nahi — jitne reliable free sources mile, utne.)"""
     intent = search_intent(query)
-    intent = dict(intent, news=True, code=True, fresh=True)
+    # News sirf tab jab sawal news/fresh ho — warna factual research me
+    # random news results bhar jate the. GitHub/HN research me hamesha.
+    intent = dict(intent, code=True,
+                  news=bool(intent.get("news") or intent.get("fresh")))
     return web_search(query, max_results=max_sources, intent=intent)
 
 

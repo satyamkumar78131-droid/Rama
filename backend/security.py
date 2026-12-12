@@ -57,6 +57,14 @@ def get_hf_token() -> str:
     return os.getenv("HF_TOKEN", "").strip()
 
 
+def get_freellm_key(header_key: str = "") -> str:
+    """FreeLLMAPI unified key: phone Settings header pehle, warna server
+    env FREELLMAPI_UNIFIED_KEY (Render dashboard me ek baar set karo —
+    phir phone me key daalna optional hai). Value kabhi log nahi hoti."""
+    return (header_key or "").strip() or os.getenv(
+        "FREELLMAPI_UNIFIED_KEY", "").strip()
+
+
 def get_groq_token() -> str:
     """GROQ_API_KEY env se lo (Groq free tier — Qwen brain ke liye); na ho to empty string."""
     return os.getenv("GROQ_API_KEY", "").strip()

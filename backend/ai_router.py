@@ -800,8 +800,17 @@ class AIRouter:
             # (citations ke saath). Na chale (region/key) to neeche parallel
             # free web search chalega — jawab khaali nahi rahega.
             if not picked and not intent["code"] and not intent["copy_format"]:
+                # Grounding ko sirf 6 second do — Gemini region/SDK hang ho
+                # to jawab latakta tha (web search "kaam nahi karta" lagta
+                # tha). Time khatm -> turant parallel web search pe jao.
                 try:
-                    grounded = gemini_grounded_search(question)
+                    from concurrent.futures import ThreadPoolExecutor
+                    _ex = ThreadPoolExecutor(max_workers=1)
+                    try:
+                        grounded = _ex.submit(
+                            gemini_grounded_search, question).result(timeout=6)
+                    finally:
+                        _ex.shutdown(wait=False, cancel_futures=True)
                 except Exception:
                     grounded = None
                 if grounded and grounded.get("answer"):
