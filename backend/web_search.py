@@ -40,8 +40,8 @@ BROWSER_UA = (
 # Wikipedia 429 deta hai, isliye API calls pe ye wala.
 API_UA = "RAMA/1.0 (personal AI assistant; free web search)"
 
-PROVIDER_TIMEOUT = 6       # ek provider ke liye max wait (seconds)
-OVERALL_DEADLINE = 9       # poori search ki deadline — iske baad jo mila wahi
+PROVIDER_TIMEOUT = 5       # ek provider ke liye max wait (seconds)
+OVERALL_DEADLINE = 7       # poori search ki deadline — iske baad jo mila wahi
 CACHE_TTL = 300            # 5 minute cache
 CACHE_MAX = 128
 

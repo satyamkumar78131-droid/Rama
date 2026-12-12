@@ -169,19 +169,27 @@ def _do_chat(req: ChatRequest, db: Session, freellm_key: str,
     if not message:
         raise HTTPException(status_code=400, detail="Message khali hai.")
 
-    # Conversation nikalo ya nayi banao
+    # Conversation + user message — kam se kam DB round-trip (speed):
+    # nayi chat me dono ek hi commit me; purani chat me id par bharosa
+    # karke seedha message save (FK fail ho to nayi chat bana lo).
     conv = None
+    is_new_conv = False
     if req.conversation_id:
-        conv = db.query(Conversation).filter(Conversation.id == req.conversation_id).first()
+        conv_id = req.conversation_id
+        try:
+            db.add(Message(conversation_id=conv_id, role="user",
+                           content=message))
+            db.commit()
+            conv = Conversation(id=conv_id)
+        except Exception:
+            db.rollback()
+            conv = None
     if conv is None:
         conv = Conversation(title=message[:60])
         db.add(conv)
+        db.add(Message(conversation=conv, role="user", content=message))
         db.commit()
-        db.refresh(conv)
-
-    # User message save karo
-    db.add(Message(conversation_id=conv.id, role="user", content=message))
-    db.commit()
+        is_new_conv = True
 
     mode = (req.mode or "fast").lower()
     if mode not in ("fast", "deep"):
@@ -198,15 +206,18 @@ def _do_chat(req: ChatRequest, db: Session, freellm_key: str,
 
     # History (aakhri 10 messages) — context ke liye
     history = []
+    if is_new_conv:
+        history = [{"role": "user", "content": message}]
     try:
-        past = (
+        past = [] if is_new_conv else (
             db.query(Message)
             .filter(Message.conversation_id == conv.id)
             .order_by(Message.id.desc())
             .limit(10)
             .all()
         )
-        history = [{"role": m.role, "content": m.content} for m in reversed(past)]
+        if past:
+            history = [{"role": m.role, "content": m.content} for m in reversed(past)]
     except Exception:
         history = []
 
@@ -230,8 +241,20 @@ def _do_chat(req: ChatRequest, db: Session, freellm_key: str,
     debug = result.get("debug")  # sirf "nahi pata" jawab pe — brain fail hone ki wajah
     activity = result.get("activity", [])
 
-    db.add(Message(conversation_id=conv.id, role="assistant", content=answer))
-    db.commit()
+    # Assistant message background me save — final jawab DB wait me
+    # na atke (streaming text pehle hi dikh chuka hota hai).
+    def _save_answer(conv_id=conv.id, text=answer):
+        from database import SessionLocal
+        _db = SessionLocal()
+        try:
+            _db.add(Message(conversation_id=conv_id, role="assistant",
+                            content=text))
+            _db.commit()
+        except Exception:
+            _db.rollback()
+        finally:
+            _db.close()
+    threading.Thread(target=_save_answer, daemon=True).start()
 
     return {"answer": answer, "sources": sources, "conversation_id": conv.id,
             "mode": mode, "brain": brain, "debug": debug,

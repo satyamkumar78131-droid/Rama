@@ -796,34 +796,33 @@ class AIRouter:
         if intent["needs_search"]:
             query = clean_search_query(question)
             emit("searching", "Web pe search kar raha hoon…", query)
-            # 11 Dec feature: Gemini Google Search grounding pehle try karo
-            # (citations ke saath). Na chale (region/key) to neeche parallel
-            # free web search chalega — jawab khaali nahi rahega.
+            # 11 Dec grounding + parallel web search EK SAATH chalao —
+            # pehle grounding (6s) phir web (9s) sequential tha, jawab
+            # 18s lagta tha. Ab grounding 4s me aaye to wahi, warna web
+            # results jo peeche-peeche taiyar ho rahe hain.
+            from concurrent.futures import ThreadPoolExecutor
+            _ex = ThreadPoolExecutor(max_workers=2)
+            _web_fut = _ex.submit(web_search, query, 8, intent)
+            grounded = None
             if not picked and not intent["code"] and not intent["copy_format"]:
-                # Grounding ko sirf 6 second do — Gemini region/SDK hang ho
-                # to jawab latakta tha (web search "kaam nahi karta" lagta
-                # tha). Time khatm -> turant parallel web search pe jao.
                 try:
-                    from concurrent.futures import ThreadPoolExecutor
-                    _ex = ThreadPoolExecutor(max_workers=1)
-                    try:
-                        grounded = _ex.submit(
-                            gemini_grounded_search, question).result(timeout=6)
-                    finally:
-                        _ex.shutdown(wait=False, cancel_futures=True)
+                    grounded = _ex.submit(
+                        gemini_grounded_search, question).result(timeout=4)
                 except Exception:
                     grounded = None
-                if grounded and grounded.get("answer"):
-                    emit("sources", f"{len(grounded.get('sources', []))} sources mile",
-                         "Google Search grounding")
-                    emit("generating", "Jawab likh raha hoon…")
-                    return done(self._brain_out(
-                        grounded["answer"], grounded.get("sources", []),
-                        grounded.get("model")))
+            if grounded and grounded.get("answer"):
+                _ex.shutdown(wait=False, cancel_futures=True)
+                emit("sources", f"{len(grounded.get('sources', []))} sources mile",
+                     "Google Search grounding")
+                emit("generating", "Jawab likh raha hoon…")
+                return done(self._brain_out(
+                    grounded["answer"], grounded.get("sources", []),
+                    grounded.get("model")))
             try:
-                results = web_search(query, max_results=8, intent=intent)
+                results = _web_fut.result(timeout=12)
             except Exception:
                 results = []
+            _ex.shutdown(wait=False, cancel_futures=True)
             if results:
                 sources = results
                 emit("sources", f"{len(results)} sources mile",

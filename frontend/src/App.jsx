@@ -309,7 +309,8 @@ export default function App() {
     const startedAt = Date.now()
     let events = []
     let streaming = ''
-    setActivity({ startedAt, events, streaming })
+    let firstDeltaAt = null
+    setActivity({ startedAt, events, streaming, firstDeltaAt })
     const body = {
       message: text,
       conversation_id: conversationId,
@@ -348,10 +349,11 @@ export default function App() {
         const { sawFinal, final } = await readNdjsonStream(`${API}/chat/stream`, body, (ev) => {
           if (ev.type === 'activity') {
             events = [...events, { stage: ev.stage || '', label: ev.label || '', detail: ev.detail || '' }]
-            setActivity({ startedAt, events, streaming })
+            setActivity({ startedAt, events, streaming, firstDeltaAt })
           } else if (ev.type === 'delta' && ev.text) {
+            if (!firstDeltaAt) firstDeltaAt = Date.now()
             streaming += ev.text
-            setActivity({ startedAt, events, streaming })
+            setActivity({ startedAt, events, streaming, firstDeltaAt })
           }
         })
         if (sawFinal && final) return finishWith(final)

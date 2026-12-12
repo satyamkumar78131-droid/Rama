@@ -29,13 +29,20 @@ export function stageIndexFor(stage, label) {
 export default function ActivityPanel({ activity, serverState }) {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    const iv = setInterval(() => setNow(Date.now()), 500)
+    const iv = setInterval(() => setNow(Date.now()), 100)
     return () => clearInterval(iv)
   }, [])
   if (!activity) return null
 
   const events = activity.events || []
-  const elapsed = Math.max(0, Math.round((now - (activity.startedAt || now)) / 1000))
+  const elapsedMs = Math.max(0, now - (activity.startedAt || now))
+  const elapsed = Math.round(elapsedMs / 1000)
+  const elapsedLabel = elapsedMs < 1000
+    ? `${elapsedMs}ms`
+    : `${(elapsedMs / 1000).toFixed(1)}s`
+  const firstMs = activity.firstDeltaAt && activity.startedAt
+    ? Math.max(0, activity.firstDeltaAt - activity.startedAt)
+    : null
   const last = events.length ? events[events.length - 1] : null
   /* Sirf wahi stage "done" dikhega jo backend ne asal me bheja hai —
      search na hua ho to search chip done nahi dikhega. */
@@ -73,7 +80,10 @@ export default function ActivityPanel({ activity, serverState }) {
         <div className="activity-main">
           <div className="activity-headline">
             {headline}
-            <span className="activity-elapsed">{elapsed}s</span>
+            <span className="activity-elapsed">
+              {elapsedLabel}
+              {firstMs !== null && ` · pehla jawab ${firstMs < 1000 ? `${firstMs}ms` : `${(firstMs / 1000).toFixed(1)}s`} me`}
+            </span>
           </div>
           {subline && <div className="activity-detail">{subline}</div>}
           <div className="activity-stages" aria-hidden="true">
